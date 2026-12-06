@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,9 +18,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Slider
@@ -42,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.daveshap.tricorder.ar.TricorderGlRenderer
+import com.daveshap.tricorder.diagnostics.DiagEntry
+import com.daveshap.tricorder.model.CvVisualStyle
 import com.daveshap.tricorder.model.LiveSensorSnapshot
 import com.daveshap.tricorder.model.ScientificColorMap
 import com.daveshap.tricorder.model.SensorLayer
@@ -50,8 +56,8 @@ import com.daveshap.tricorder.model.ViewMode
 import java.util.Locale
 import kotlinx.coroutines.delay
 
-private val HudBg = Color(0xCC070C14)
-private val HudBorder = Color(0x5529D9FF)
+private val HudBg = Color(0xD8060B13)
+private val HudBorder = Color(0x6629D9FF)
 private val AccentCyan = Color(0xFF29D9FF)
 private val AccentAmber = Color(0xFFFFB74D)
 private val AccentGreen = Color(0xFF4ADE80)
@@ -59,30 +65,36 @@ private val AccentRed = Color(0xFFFF5252)
 private val TextPrimary = Color(0xFFEBF6FF)
 private val TextDim = Color(0xFF8AA4BC)
 
-@SuppressLint("ClickableViewAccessibility")
+@SuppressLint("ClickableViewAccessibility", "UnusedBoxWithConstraintsScope")
 @Composable
 fun TricorderScreen(
   state: TricorderUiState,
+  diagLogs: List<DiagEntry>,
+  diagErrorCount: Int,
   renderer: TricorderGlRenderer,
   onGlSurfaceCreated: (GLSurfaceView) -> Unit,
   onSetViewMode: (ViewMode) -> Unit,
+  onToggleCvStyle: () -> Unit,
+  onToggleFollowPhone: () -> Unit,
   onSetLayer: (SensorLayer) -> Unit,
   onSelectWifiBssid: (String?) -> Unit,
   onToggleRecord: () -> Unit,
   onToggleStructure: () -> Unit,
-  onToggleSensors: () -> Unit,
   onToggleSlice: () -> Unit,
   onSetSliceCeiling: (Float) -> Unit,
-  onRecenterDollhouse: () -> Unit,
   onClearMap: () -> Unit,
   onExportPly: () -> Unit,
+  onCopyLogs: () -> Unit,
+  onShareLogs: () -> Unit,
+  onClearLogs: () -> Unit,
   onDismissMessage: () -> Unit
 ) {
   var showWifiPicker by remember { mutableStateOf(false) }
+  var showLogsDrawer by remember { mutableStateOf(false) }
 
-  // Keep renderer flags synced with Compose state
   LaunchedEffect(
     state.viewMode,
+    state.cvStyle,
     state.activeLayer,
     state.selectedWifiBssid,
     state.isRecording,
@@ -92,6 +104,7 @@ fun TricorderScreen(
     state.sliceCeilingMeters
   ) {
     renderer.viewMode = state.viewMode
+    renderer.cvStyle = state.cvStyle
     renderer.activeLayer = state.activeLayer
     renderer.selectedWifiBssid = state.selectedWifiBssid
     renderer.isRecording = state.isRecording
@@ -108,8 +121,11 @@ fun TricorderScreen(
     }
   }
 
-  Box(modifier = Modifier.fillMaxSize().background(Color(0xFF05080F))) {
-    // 1. Fullscreen 60 FPS OpenGL ES 3.0 AR / 3D Dollhouse Viewport
+  BoxWithConstraints(modifier = Modifier.fillMaxSize().background(Color(0xFF060911))) {
+    val fullW = maxWidth
+    val fullH = maxHeight
+
+    // 1. Single 60 FPS OpenGL ES 3.0 Surface rendering both CV Tracker & Live 3D Map
     AndroidView(
       modifier = Modifier.fillMaxSize(),
       factory = { context ->
@@ -124,6 +140,7 @@ fun TricorderScreen(
           var prevY = 0f
           var prevFocusX = 0f
           var prevFocusY = 0f
+          var gestureInMapZone = false
 
           val scaleDetector = ScaleGestureDetector(
             context,
@@ -145,23 +162,29 @@ fun TricorderScreen(
             }
           )
 
-          setOnTouchListener { _, event ->
-            if (renderer.viewMode != ViewMode.DOLLHOUSE_3D) return@setOnTouchListener false
+          setOnTouchListener { view, event ->
+            val mode = renderer.viewMode
+            if (mode == ViewMode.AR_XRAY) return@setOnTouchListener false
+
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+              val yFracFromTop = event.y / view.height.coerceAtLeast(1).toFloat()
+              val mapTopFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC
+              val mapBotFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_BOTTOM_FRAC
+              gestureInMapZone = (mode == ViewMode.DOLLHOUSE_3D) ||
+                (yFracFromTop in mapTopFromTop..mapBotFromTop)
+              prevX = event.x
+              prevY = event.y
+            }
+
+            if (!gestureInMapZone) return@setOnTouchListener false
+
             scaleDetector.onTouchEvent(event)
-            if (!scaleDetector.isInProgress && event.pointerCount == 1) {
-              when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                  prevX = event.x
-                  prevY = event.y
-                }
-                MotionEvent.ACTION_MOVE -> {
-                  val dx = event.x - prevX
-                  val dy = event.y - prevY
-                  prevX = event.x
-                  prevY = event.y
-                  renderer.orbitCamera.onOrbitDrag(dx, dy)
-                }
-              }
+            if (!scaleDetector.isInProgress && event.pointerCount == 1 && event.actionMasked == MotionEvent.ACTION_MOVE) {
+              val dx = event.x - prevX
+              val dy = event.y - prevY
+              prevX = event.x
+              prevY = event.y
+              renderer.orbitCamera.onOrbitDrag(dx, dy)
             }
             true
           }
@@ -171,17 +194,106 @@ fun TricorderScreen(
       }
     )
 
-    // 2. Top Telemetry Header (Pose, Voxel Counts, 6-Channel Live Instrument Readout)
+    // 2. Dual-Viewport Instrument Frames & Inline Controls (in SPLIT_DUAL mode)
+    if (state.viewMode == ViewMode.SPLIT_DUAL) {
+      val cvTop = fullH * (1f - TricorderGlRenderer.SPLIT_CV_TOP_FRAC)
+      val cvHeight = fullH * (TricorderGlRenderer.SPLIT_CV_TOP_FRAC - TricorderGlRenderer.SPLIT_CV_BOTTOM_FRAC)
+      val mapTop = fullH * (1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC)
+      val mapHeight = fullH * (TricorderGlRenderer.SPLIT_MAP_TOP_FRAC - TricorderGlRenderer.SPLIT_MAP_BOTTOM_FRAC)
+      val sidePad = fullW * 0.025f
+
+      // Upper Window Frame: Live CV Feature Tracker
+      Box(
+        modifier = Modifier
+          .offset(x = sidePad, y = cvTop)
+          .width(fullW - sidePad * 2)
+          .height(cvHeight)
+          .border(1.dp, AccentGreen.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0x99040A0E))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "CV FEED // ${state.cvFeatureCount} CORNERS • ${state.renderFps} FPS",
+            color = AccentGreen,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            MiniPaneButton(
+              label = if (state.cvStyle == CvVisualStyle.PHOSPHOR_GREEN) "PHOSPHOR" else "RGB",
+              accent = AccentGreen,
+              onClick = onToggleCvStyle
+            )
+            MiniPaneButton(
+              label = "⤢ FULL",
+              accent = AccentCyan,
+              onClick = { onSetViewMode(ViewMode.AR_XRAY) }
+            )
+          }
+        }
+      }
+
+      // Lower Window Frame: Real-Time 3D Volumetric Map
+      Box(
+        modifier = Modifier
+          .offset(x = sidePad, y = mapTop)
+          .width(fullW - sidePad * 2)
+          .height(mapHeight)
+          .border(1.dp, AccentCyan.copy(alpha = 0.60f), RoundedCornerShape(6.dp))
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0x99050B14))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Text(
+            text = "3D MAP // ${state.structuralPointCount} PTS • ${state.sensorVoxelCount} VOX",
+            color = AccentCyan,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            MiniPaneButton(
+              label = if (state.followPhoneIn3d) "FOLLOW: ON" else "FOLLOW: OFF",
+              accent = if (state.followPhoneIn3d) AccentAmber else TextDim,
+              onClick = onToggleFollowPhone
+            )
+            MiniPaneButton(
+              label = "⤢ FULL",
+              accent = AccentAmber,
+              onClick = { onSetViewMode(ViewMode.DOLLHOUSE_3D) }
+            )
+          }
+        }
+      }
+    }
+
+    // 3. Top Telemetry Header
     Column(
       modifier = Modifier
         .align(Alignment.TopCenter)
         .fillMaxWidth()
         .statusBarsPadding()
-        .padding(horizontal = 10.dp, vertical = 6.dp)
+        .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
-      TopStatusCard(state = state)
+      TopStatusCard(
+        state = state,
+        diagErrorCount = diagErrorCount,
+        onOpenLogs = { showLogsDrawer = true }
+      )
 
-      Spacer(modifier = Modifier.height(6.dp))
+      Spacer(modifier = Modifier.height(4.dp))
 
       LiveSensorReadoutGrid(
         sensors = state.sensors,
@@ -189,16 +301,12 @@ fun TricorderScreen(
         selectedWifiBssid = state.selectedWifiBssid,
         onTapLayer = { layer ->
           onSetLayer(layer)
-          if (layer == SensorLayer.WIFI) {
-            showWifiPicker = !showWifiPicker
-          } else {
-            showWifiPicker = false
-          }
+          showWifiPicker = if (layer == SensorLayer.WIFI) !showWifiPicker else false
         }
       )
 
       if (showWifiPicker && state.activeLayer == SensorLayer.WIFI && state.sensors.topWifiNetworks.isNotEmpty()) {
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
         WifiBssidFilterBar(
           networks = state.sensors.topWifiNetworks,
           selectedBssid = state.selectedWifiBssid,
@@ -210,89 +318,94 @@ fun TricorderScreen(
       }
 
       if (state.exportMessage != null) {
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
         Box(
           modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xDD10263A))
+            .background(Color(0xEE10263A))
             .border(1.dp, AccentCyan, RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
           Text(
             text = state.exportMessage,
             color = TextPrimary,
-            fontSize = 12.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace
           )
         }
       }
     }
 
-    // 3. Bottom Control Deck (Colorbar Legend, Height Slice Slider, Mode & Export Controls)
+    // 4. Bottom Control Deck
     Column(
       modifier = Modifier
         .align(Alignment.BottomCenter)
         .fillMaxWidth()
         .navigationBarsPadding()
-        .padding(horizontal = 10.dp, vertical = 8.dp)
+        .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
       if (state.sliceEnabled) {
         SliceControlBar(
           sliceMeters = state.sliceCeilingMeters,
           onChange = onSetSliceCeiling
         )
-        Spacer(modifier = Modifier.height(6.dp))
+        Spacer(modifier = Modifier.height(4.dp))
       }
 
       TurboColorScaleLegend(layer = state.activeLayer)
 
-      Spacer(modifier = Modifier.height(6.dp))
+      Spacer(modifier = Modifier.height(5.dp))
 
-      // Layer Selector Strip
       Row(
         modifier = Modifier
           .fillMaxWidth()
           .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
       ) {
         SensorLayer.entries.forEach { layer ->
-          val active = state.activeLayer == layer
           HudChip(
             label = layer.shortLabel,
-            active = active,
+            active = state.activeLayer == layer,
             accent = AccentCyan,
             onClick = { onSetLayer(layer) }
           )
         }
       }
 
-      Spacer(modifier = Modifier.height(6.dp))
+      Spacer(modifier = Modifier.height(5.dp))
 
-      // Primary Action Row
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .clip(RoundedCornerShape(12.dp))
+          .clip(RoundedCornerShape(10.dp))
           .background(HudBg)
-          .border(1.dp, HudBorder, RoundedCornerShape(12.dp))
-          .padding(horizontal = 8.dp, vertical = 8.dp),
+          .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
+          .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
+        // Cycle / toggle view mode: SPLIT <-> CV FULL <-> 3D FULL
         HudChip(
-          label = if (state.viewMode == ViewMode.AR_XRAY) "3D MAP" else "AR LIVE",
-          active = state.viewMode == ViewMode.DOLLHOUSE_3D,
+          label = when (state.viewMode) {
+            ViewMode.SPLIT_DUAL -> "VIEW: SPLIT"
+            ViewMode.AR_XRAY -> "VIEW: CV"
+            ViewMode.DOLLHOUSE_3D -> "VIEW: 3D"
+          },
+          active = true,
           accent = AccentAmber,
           onClick = {
-            onSetViewMode(
-              if (state.viewMode == ViewMode.AR_XRAY) ViewMode.DOLLHOUSE_3D else ViewMode.AR_XRAY
-            )
+            val next = when (state.viewMode) {
+              ViewMode.SPLIT_DUAL -> ViewMode.DOLLHOUSE_3D
+              ViewMode.DOLLHOUSE_3D -> ViewMode.AR_XRAY
+              ViewMode.AR_XRAY -> ViewMode.SPLIT_DUAL
+            }
+            onSetViewMode(next)
           }
         )
 
         HudChip(
-          label = if (state.isRecording) "REC ●" else "PAUSED",
+          label = if (state.isRecording) "REC ●" else "PAUSE",
           active = state.isRecording,
           accent = if (state.isRecording) AccentGreen else AccentRed,
           onClick = onToggleRecord
@@ -312,15 +425,6 @@ fun TricorderScreen(
           onClick = onToggleSlice
         )
 
-        if (state.viewMode == ViewMode.DOLLHOUSE_3D) {
-          HudChip(
-            label = "CENTER",
-            active = false,
-            accent = AccentCyan,
-            onClick = onRecenterDollhouse
-          )
-        }
-
         HudChip(
           label = "PLY ↗",
           active = false,
@@ -336,68 +440,188 @@ fun TricorderScreen(
         )
       }
     }
+
+    // 5. In-App Crash & Diagnostics Log Drawer
+    if (showLogsDrawer) {
+      DiagnosticsDrawerOverlay(
+        logs = diagLogs,
+        onCopy = onCopyLogs,
+        onShare = onShareLogs,
+        onClear = onClearLogs,
+        onClose = { showLogsDrawer = false }
+      )
+    }
   }
 }
 
 @Composable
-private fun TopStatusCard(state: TricorderUiState) {
+private fun MiniPaneButton(label: String, accent: Color, onClick: () -> Unit) {
+  Box(
+    modifier = Modifier
+      .clip(RoundedCornerShape(4.dp))
+      .background(Color(0xAA0D1B2A))
+      .border(1.dp, accent.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
+      .clickable(onClick = onClick)
+      .padding(horizontal = 6.dp, vertical = 2.dp)
+  ) {
+    Text(
+      text = label,
+      color = accent,
+      fontSize = 8.5.sp,
+      fontWeight = FontWeight.Bold,
+      fontFamily = FontFamily.Monospace
+    )
+  }
+}
+
+@Composable
+private fun TopStatusCard(
+  state: TricorderUiState,
+  diagErrorCount: Int,
+  onOpenLogs: () -> Unit
+) {
   Row(
     modifier = Modifier
       .fillMaxWidth()
-      .clip(RoundedCornerShape(10.dp))
+      .clip(RoundedCornerShape(9.dp))
       .background(HudBg)
-      .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
-      .padding(horizontal = 10.dp, vertical = 7.dp),
+      .border(1.dp, HudBorder, RoundedCornerShape(9.dp))
+      .padding(horizontal = 9.dp, vertical = 5.dp),
     horizontalArrangement = Arrangement.SpaceBetween,
     verticalAlignment = Alignment.CenterVertically
   ) {
-    Column {
+    Column(modifier = Modifier.weight(1f)) {
       Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
           modifier = Modifier
-            .width(8.dp)
-            .height(8.dp)
+            .width(7.dp)
+            .height(7.dp)
             .clip(RoundedCornerShape(4.dp))
             .background(if (state.isTracking) AccentGreen else AccentAmber)
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
-          text = "TRICORDER // ${state.trackingStatus}",
+          text = state.trackingStatus,
           color = TextPrimary,
-          fontSize = 11.sp,
+          fontSize = 10.5.sp,
           fontWeight = FontWeight.Bold,
-          fontFamily = FontFamily.Monospace
+          fontFamily = FontFamily.Monospace,
+          maxLines = 1
         )
       }
       Text(
         text = String.format(
           Locale.US,
-          "XYZ: (%+.2f, %+.2f, %+.2f)m  •  %s",
+          "XYZ(%+.2f, %+.2f, %+.2f)m • %s",
           state.poseX,
           state.poseY,
           state.poseZ,
           state.depthModeLabel
         ),
         color = TextDim,
-        fontSize = 10.sp,
-        fontFamily = FontFamily.Monospace
+        fontSize = 9.5.sp,
+        fontFamily = FontFamily.Monospace,
+        maxLines = 1
       )
     }
 
-    Column(horizontalAlignment = Alignment.End) {
-      Text(
-        text = "${state.structuralPointCount / 1000}.${(state.structuralPointCount % 1000) / 100}k pts",
-        color = AccentCyan,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        fontFamily = FontFamily.Monospace
-      )
-      Text(
-        text = "${state.sensorVoxelCount} vox",
-        color = AccentAmber,
-        fontSize = 10.sp,
-        fontFamily = FontFamily.Monospace
-      )
+    HudChip(
+      label = if (diagErrorCount > 0) "LOGS ($diagErrorCount)" else "LOGS",
+      active = diagErrorCount > 0,
+      accent = if (diagErrorCount > 0) AccentRed else AccentCyan,
+      onClick = onOpenLogs
+    )
+  }
+}
+
+@Composable
+private fun DiagnosticsDrawerOverlay(
+  logs: List<DiagEntry>,
+  onCopy: () -> Unit,
+  onShare: () -> Unit,
+  onClear: () -> Unit,
+  onClose: () -> Unit
+) {
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(Color(0xEB040810))
+      .statusBarsPadding()
+      .navigationBarsPadding()
+      .padding(12.dp)
+  ) {
+    Column(modifier = Modifier.fillMaxSize()) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text(
+          text = "CRASH & GL DIAGNOSTICS (${logs.size})",
+          color = AccentCyan,
+          fontSize = 13.sp,
+          fontWeight = FontWeight.Bold,
+          fontFamily = FontFamily.Monospace
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          HudChip("COPY", false, AccentCyan, onCopy)
+          HudChip("SHARE", false, AccentAmber, onShare)
+          HudChip("CLEAR", false, AccentRed, onClear)
+          HudChip("CLOSE ✕", true, AccentGreen, onClose)
+        }
+      }
+
+      Spacer(modifier = Modifier.height(8.dp))
+
+      LazyColumn(
+        modifier = Modifier
+          .fillMaxSize()
+          .clip(RoundedCornerShape(8.dp))
+          .background(Color(0xFF08101C))
+          .border(1.dp, HudBorder, RoundedCornerShape(8.dp))
+          .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        if (logs.isEmpty()) {
+          item {
+            Text(
+              text = "No errors or logs recorded.",
+              color = TextDim,
+              fontSize = 11.sp,
+              fontFamily = FontFamily.Monospace
+            )
+          }
+        } else {
+          items(logs) { entry ->
+            val col = when (entry.level) {
+              "CRASH", "ERROR" -> AccentRed
+              "WARN" -> AccentAmber
+              else -> AccentGreen
+            }
+            Column(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color(0xFF0D1829))
+                .padding(6.dp)
+            ) {
+              Text(
+                text = "[${entry.timestamp}] ${entry.level} // ${entry.tag}",
+                color = col,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+              )
+              Text(
+                text = entry.message,
+                color = TextPrimary,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+              )
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -417,13 +641,13 @@ private fun LiveSensorReadoutGrid(
     "-- dBm"
   }
   val wifiSub = when {
-    selectedWifiBssid != null -> "Filter ${selectedWifiBssid.takeLast(8)}"
-    sensors.wifiConnectedSsid.isNotBlank() -> "${sensors.wifiConnectedSsid} (${sensors.wifiApCount} APs)"
-    else -> "${sensors.wifiApCount} APs (tap filter)"
+    selectedWifiBssid != null -> "AP ${selectedWifiBssid.takeLast(8)}"
+    sensors.wifiConnectedSsid.isNotBlank() -> "${sensors.wifiConnectedSsid} (${sensors.wifiApCount})"
+    else -> "${sensors.wifiApCount} APs"
   }
 
   val bleVal = if (sensors.bleStrongestDbm.isFinite()) "${sensors.bleStrongestDbm.toInt()} dBm" else "-- dBm"
-  val bleSub = "${sensors.bleActiveDevices} dev • ${sensors.blePacketsPerSec} pkt/s"
+  val bleSub = "${sensors.bleActiveDevices} dev • ${sensors.blePacketsPerSec}/s"
 
   val emfVal = if (sensors.emfMagnitudeUt.isFinite()) {
     String.format(Locale.US, "%.1f μT", sensors.emfMagnitudeUt)
@@ -432,24 +656,24 @@ private fun LiveSensorReadoutGrid(
   }
   val emfSub = String.format(
     Locale.US,
-    "B(%+.0f,%+.0f,%+.0f)",
+    "(%+.0f,%+.0f,%+.0f)",
     sensors.emfSensorBx,
     sensors.emfSensorBy,
     sensors.emfSensorBz
   )
 
   val luxVal = if (sensors.lux.isFinite()) String.format(Locale.US, "%.0f lx", sensors.lux) else "-- lx"
-  val luxSub = "Front Photometer"
+  val luxSub = "Photometer"
 
   val baroVal = if (sensors.pressureHpa.isFinite()) {
-    String.format(Locale.US, "%.2f hPa", sensors.pressureHpa)
+    String.format(Locale.US, "%.2f", sensors.pressureHpa)
   } else {
     "-- hPa"
   }
   val baroDelta = if (sensors.pressureHpa.isFinite() && sensors.baselinePressureHpa.isFinite()) {
-    String.format(Locale.US, "Δ %+.2f hPa", sensors.pressureHpa - sensors.baselinePressureHpa)
+    String.format(Locale.US, "Δ%+.2f hPa", sensors.pressureHpa - sensors.baselinePressureHpa)
   } else {
-    "MEMS Baro"
+    "hPa"
   }
 
   val gnssVal = when {
@@ -458,14 +682,14 @@ private fun LiveSensorReadoutGrid(
     else -> "-- dBHz"
   }
   val gnssSub = if (sensors.gnssSatellitesVisible > 0) {
-    "GNSS ${sensors.gnssSatellitesUsed}/${sensors.gnssSatellitesVisible} sats"
+    "${sensors.gnssSatellitesUsed}/${sensors.gnssSatellitesVisible} sats"
   } else if (sensors.cellularDbm.isFinite()) {
-    "5G/LTE RSRP"
+    "5G/LTE"
   } else {
-    "Searching sky..."
+    "GNSS"
   }
 
-  Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+  Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
       TelemetryCell(Modifier.weight(1f), "WI-FI", wifiVal, wifiSub, activeLayer == SensorLayer.WIFI) {
         onTapLayer(SensorLayer.WIFI)
@@ -502,35 +726,41 @@ private fun TelemetryCell(
 ) {
   Column(
     modifier = modifier
-      .clip(RoundedCornerShape(8.dp))
-      .background(if (selected) Color(0xDD0E2538) else HudBg)
+      .clip(RoundedCornerShape(7.dp))
+      .background(if (selected) Color(0xE00E2538) else HudBg)
       .border(
         width = if (selected) 1.5.dp else 1.dp,
         color = if (selected) AccentCyan else Color(0x3329D9FF),
-        shape = RoundedCornerShape(8.dp)
+        shape = RoundedCornerShape(7.dp)
       )
       .clickable(onClick = onClick)
-      .padding(horizontal = 7.dp, vertical = 5.dp)
+      .padding(horizontal = 6.dp, vertical = 3.dp)
   ) {
-    Text(
-      text = title,
-      color = if (selected) AccentCyan else TextDim,
-      fontSize = 9.sp,
-      fontWeight = FontWeight.Bold,
-      fontFamily = FontFamily.Monospace
-    )
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      Text(
+        text = title,
+        color = if (selected) AccentCyan else TextDim,
+        fontSize = 8.5.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Monospace
+      )
+      Text(
+        text = subtitle,
+        color = TextDim,
+        fontSize = 7.5.sp,
+        fontFamily = FontFamily.Monospace,
+        maxLines = 1
+      )
+    }
     Text(
       text = value,
       color = TextPrimary,
-      fontSize = 12.sp,
+      fontSize = 11.sp,
       fontWeight = FontWeight.Bold,
-      fontFamily = FontFamily.Monospace,
-      maxLines = 1
-    )
-    Text(
-      text = subtitle,
-      color = TextDim,
-      fontSize = 8.5.sp,
       fontFamily = FontFamily.Monospace,
       maxLines = 1
     )
@@ -549,23 +779,15 @@ private fun WifiBssidFilterBar(
       .clip(RoundedCornerShape(8.dp))
       .background(HudBg)
       .border(1.dp, AccentCyan, RoundedCornerShape(8.dp))
-      .padding(6.dp)
+      .padding(5.dp)
       .horizontalScroll(rememberScrollState()),
-    horizontalArrangement = Arrangement.spacedBy(6.dp)
+    horizontalArrangement = Arrangement.spacedBy(5.dp)
   ) {
-    HudChip(
-      label = "ALL APs",
-      active = selectedBssid == null,
-      accent = AccentCyan,
-      onClick = { onSelect(null) }
-    )
+    HudChip("ALL APs", selectedBssid == null, AccentCyan) { onSelect(null) }
     networks.forEach { net ->
-      HudChip(
-        label = "${net.displayLabel} ${net.rssiDbm}",
-        active = selectedBssid == net.bssid,
-        accent = AccentCyan,
-        onClick = { onSelect(net.bssid) }
-      )
+      HudChip("${net.displayLabel} ${net.rssiDbm}", selectedBssid == net.bssid, AccentCyan) {
+        onSelect(net.bssid)
+      }
     }
   }
 }
@@ -583,40 +805,30 @@ private fun TurboColorScaleLegend(layer: SensorLayer) {
   Column(
     modifier = Modifier
       .fillMaxWidth()
-      .clip(RoundedCornerShape(8.dp))
+      .clip(RoundedCornerShape(7.dp))
       .background(HudBg)
-      .border(1.dp, Color(0x3329D9FF), RoundedCornerShape(8.dp))
-      .padding(horizontal = 10.dp, vertical = 5.dp)
+      .border(1.dp, Color(0x3329D9FF), RoundedCornerShape(7.dp))
+      .padding(horizontal = 9.dp, vertical = 4.dp)
   ) {
     Row(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.SpaceBetween
     ) {
+      Text(layer.legendMin, color = TextDim, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
       Text(
-        text = layer.legendMin,
-        color = TextDim,
-        fontSize = 9.sp,
-        fontFamily = FontFamily.Monospace
-      )
-      Text(
-        text = "${layer.fullTitle} (${layer.unit})",
+        "${layer.fullTitle} (${layer.unit})",
         color = TextPrimary,
-        fontSize = 9.5.sp,
+        fontSize = 9.sp,
         fontWeight = FontWeight.SemiBold,
         fontFamily = FontFamily.Monospace
       )
-      Text(
-        text = layer.legendMax,
-        color = TextDim,
-        fontSize = 9.sp,
-        fontFamily = FontFamily.Monospace
-      )
+      Text(layer.legendMax, color = TextDim, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
     }
-    Spacer(modifier = Modifier.height(3.dp))
+    Spacer(modifier = Modifier.height(2.dp))
     Box(
       modifier = Modifier
         .fillMaxWidth()
-        .height(6.dp)
+        .height(5.dp)
         .clip(RoundedCornerShape(3.dp))
         .background(Brush.horizontalGradient(stops))
     )
@@ -631,13 +843,13 @@ private fun SliceControlBar(sliceMeters: Float, onChange: (Float) -> Unit) {
       .clip(RoundedCornerShape(8.dp))
       .background(HudBg)
       .border(1.dp, AccentAmber, RoundedCornerShape(8.dp))
-      .padding(horizontal = 10.dp, vertical = 2.dp),
+      .padding(horizontal = 10.dp, vertical = 1.dp),
     verticalAlignment = Alignment.CenterVertically
   ) {
     Text(
       text = String.format(Locale.US, "CEIL %+.2fm", sliceMeters),
       color = AccentAmber,
-      fontSize = 10.sp,
+      fontSize = 9.5.sp,
       fontWeight = FontWeight.Bold,
       fontFamily = FontFamily.Monospace
     )
@@ -647,10 +859,7 @@ private fun SliceControlBar(sliceMeters: Float, onChange: (Float) -> Unit) {
       onValueChange = onChange,
       valueRange = -1.5f..3.5f,
       modifier = Modifier.weight(1f),
-      colors = SliderDefaults.colors(
-        thumbColor = AccentAmber,
-        activeTrackColor = AccentAmber
-      )
+      colors = SliderDefaults.colors(thumbColor = AccentAmber, activeTrackColor = AccentAmber)
     )
   }
 }
@@ -664,21 +873,21 @@ private fun HudChip(
 ) {
   Box(
     modifier = Modifier
-      .clip(RoundedCornerShape(7.dp))
+      .clip(RoundedCornerShape(6.dp))
       .background(if (active) accent.copy(alpha = 0.24f) else Color(0x88101A28))
       .border(
         width = 1.dp,
         color = if (active) accent else Color(0x4456728C),
-        shape = RoundedCornerShape(7.dp)
+        shape = RoundedCornerShape(6.dp)
       )
       .clickable(onClick = onClick)
-      .padding(horizontal = 9.dp, vertical = 6.dp),
+      .padding(horizontal = 8.dp, vertical = 5.dp),
     contentAlignment = Alignment.Center
   ) {
     Text(
       text = label,
       color = if (active) accent else TextPrimary,
-      fontSize = 10.5.sp,
+      fontSize = 10.sp,
       fontWeight = FontWeight.Bold,
       fontFamily = FontFamily.Monospace
     )

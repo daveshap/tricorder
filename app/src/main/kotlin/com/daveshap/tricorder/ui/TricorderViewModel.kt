@@ -1,12 +1,17 @@
 package com.daveshap.tricorder.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.daveshap.tricorder.ar.OrbitCameraController
+import com.daveshap.tricorder.diagnostics.DiagEntry
+import com.daveshap.tricorder.diagnostics.TricorderDiagnostics
+import com.daveshap.tricorder.model.CvVisualStyle
 import com.daveshap.tricorder.model.SensorLayer
 import com.daveshap.tricorder.model.TricorderUiState
 import com.daveshap.tricorder.model.ViewMode
@@ -33,6 +38,9 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
   private val _uiState = MutableStateFlow(TricorderUiState())
   val uiState: StateFlow<TricorderUiState> = _uiState.asStateFlow()
 
+  val diagLogs: StateFlow<List<DiagEntry>> = TricorderDiagnostics.logsFlow
+  val diagErrorCount: StateFlow<Int> = TricorderDiagnostics.errorCount
+
   init {
     viewModelScope.launch {
       sensorCollector.snapshot.collect { snap ->
@@ -40,7 +48,8 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
           state.copy(
             sensors = snap,
             structuralPointCount = worldStore.getStructureCount(),
-            sensorVoxelCount = worldStore.getSensorVoxelCount()
+            sensorVoxelCount = worldStore.getSensorVoxelCount(),
+            followPhoneIn3d = orbitCamera.autoFollow
           )
         }
       }
@@ -61,10 +70,31 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun setViewMode(mode: ViewMode) {
     val cur = _uiState.value
-    if (mode == ViewMode.DOLLHOUSE_3D) {
-      orbitCamera.recenter(cur.poseX, cur.poseY, cur.poseZ)
+    if (mode == ViewMode.DOLLHOUSE_3D || mode == ViewMode.SPLIT_DUAL) {
+      orbitCamera.recenterAndFollow(cur.poseX, cur.poseY, cur.poseZ)
     }
-    _uiState.update { it.copy(viewMode = mode) }
+    _uiState.update { it.copy(viewMode = mode, followPhoneIn3d = orbitCamera.autoFollow) }
+  }
+
+  fun toggleCvStyle() {
+    _uiState.update {
+      val next = if (it.cvStyle == CvVisualStyle.COLOR_HUD) {
+        CvVisualStyle.PHOSPHOR_GREEN
+      } else {
+        CvVisualStyle.COLOR_HUD
+      }
+      it.copy(cvStyle = next)
+    }
+  }
+
+  fun toggleFollowPhone() {
+    val cur = _uiState.value
+    if (!orbitCamera.autoFollow) {
+      orbitCamera.recenterAndFollow(cur.poseX, cur.poseY, cur.poseZ)
+    } else {
+      orbitCamera.autoFollow = false
+    }
+    _uiState.update { it.copy(followPhoneIn3d = orbitCamera.autoFollow) }
   }
 
   fun setActiveLayer(layer: SensorLayer) {
@@ -83,10 +113,6 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
     _uiState.update { it.copy(showStructure = !it.showStructure) }
   }
 
-  fun toggleSensors() {
-    _uiState.update { it.copy(showSensors = !it.showSensors) }
-  }
-
   fun toggleSlice() {
     _uiState.update { state ->
       val enabling = !state.sliceEnabled
@@ -99,11 +125,6 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun setSliceCeiling(meters: Float) {
     _uiState.update { it.copy(sliceCeilingMeters = meters) }
-  }
-
-  fun recenterDollhouse() {
-    val s = _uiState.value
-    orbitCamera.recenter(s.poseX, s.poseY, s.poseZ)
   }
 
   fun clearMap() {
@@ -127,7 +148,9 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
     status: String,
     px: Float,
     py: Float,
-    pz: Float
+    pz: Float,
+    cvFeatures: Int,
+    fps: Int
   ) {
     _uiState.update {
       it.copy(
@@ -135,13 +158,35 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
         trackingStatus = status,
         poseX = px,
         poseY = py,
-        poseZ = pz
+        poseZ = pz,
+        cvFeatureCount = cvFeatures,
+        renderFps = fps,
+        followPhoneIn3d = orbitCamera.autoFollow
       )
     }
   }
 
   fun updateDepthModeLabel(label: String) {
     _uiState.update { it.copy(depthModeLabel = label) }
+  }
+
+  fun copyLogsToClipboard(context: Context) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    cm?.setPrimaryClip(ClipData.newPlainText("Tricorder Diagnostics", TricorderDiagnostics.exportAsText()))
+    _uiState.update { it.copy(exportMessage = "Copied diagnostics log to clipboard") }
+  }
+
+  fun shareLogs(context: Context) {
+    val intent = Intent(Intent.ACTION_SEND).apply {
+      type = "text/plain"
+      putExtra(Intent.EXTRA_SUBJECT, "Tricorder Diagnostics & Crash Log")
+      putExtra(Intent.EXTRA_TEXT, TricorderDiagnostics.exportAsText())
+    }
+    context.startActivity(Intent.createChooser(intent, "Share Diagnostics Log"))
+  }
+
+  fun clearDiagnostics() {
+    TricorderDiagnostics.clear()
   }
 
   fun exportAndSharePly(activityContext: Context) {
@@ -169,6 +214,7 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
         }
         activityContext.startActivity(Intent.createChooser(shareIntent, "Export 3D PLY Point Clouds"))
       } catch (e: Throwable) {
+        TricorderDiagnostics.error("Export", "PLY export failed", e)
         _uiState.update { it.copy(exportMessage = "Export error: ${e.message}") }
       }
     }

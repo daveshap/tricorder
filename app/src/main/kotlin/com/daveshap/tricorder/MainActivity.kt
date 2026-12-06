@@ -15,6 +15,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import com.daveshap.tricorder.ar.TricorderGlRenderer
+import com.daveshap.tricorder.diagnostics.TricorderDiagnostics
 import com.daveshap.tricorder.ui.TricorderScreen
 import com.daveshap.tricorder.ui.TricorderViewModel
 import com.daveshap.tricorder.ui.theme.TricorderTheme
@@ -38,6 +39,7 @@ class MainActivity : ComponentActivity() {
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
+    TricorderDiagnostics.init(this)
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -46,8 +48,8 @@ class MainActivity : ComponentActivity() {
       worldStore = viewModel.worldStore,
       orbitCamera = viewModel.orbitCamera,
       latestSensorsProvider = { viewModel.sensorCollector.latestSnapshot },
-      onFrameTelemetry = { tracking, status, px, py, pz ->
-        viewModel.updateArTelemetry(tracking, status, px, py, pz)
+      onFrameTelemetry = { tracking, status, px, py, pz, cvFeat, fps ->
+        viewModel.updateArTelemetry(tracking, status, px, py, pz, cvFeat, fps)
       }
     )
 
@@ -56,8 +58,13 @@ class MainActivity : ComponentActivity() {
     setContent {
       TricorderTheme(darkTheme = true, dynamicColor = false) {
         val state by viewModel.uiState.collectAsState()
+        val diagLogs by viewModel.diagLogs.collectAsState()
+        val diagErrorCount by viewModel.diagErrorCount.collectAsState()
+
         TricorderScreen(
           state = state,
+          diagLogs = diagLogs,
+          diagErrorCount = diagErrorCount,
           renderer = renderer,
           onGlSurfaceCreated = { surface ->
             glSurfaceView = surface
@@ -70,16 +77,19 @@ class MainActivity : ComponentActivity() {
             renderer.notifyViewportChanged(rot, surface.width, surface.height)
           },
           onSetViewMode = viewModel::setViewMode,
+          onToggleCvStyle = viewModel::toggleCvStyle,
+          onToggleFollowPhone = viewModel::toggleFollowPhone,
           onSetLayer = viewModel::setActiveLayer,
           onSelectWifiBssid = viewModel::setSelectedWifiBssid,
           onToggleRecord = viewModel::toggleRecording,
           onToggleStructure = viewModel::toggleStructure,
-          onToggleSensors = viewModel::toggleSensors,
           onToggleSlice = viewModel::toggleSlice,
           onSetSliceCeiling = viewModel::setSliceCeiling,
-          onRecenterDollhouse = viewModel::recenterDollhouse,
           onClearMap = viewModel::clearMap,
           onExportPly = { viewModel.exportAndSharePly(this) },
+          onCopyLogs = { viewModel.copyLogsToClipboard(this) },
+          onShareLogs = { viewModel.shareLogs(this) },
+          onClearLogs = viewModel::clearDiagnostics,
           onDismissMessage = viewModel::clearExportMessage
         )
       }
@@ -129,7 +139,7 @@ class MainActivity : ComponentActivity() {
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
       PackageManager.PERMISSION_GRANTED
     ) {
-      viewModel.updateArTelemetry(false, "Grant Camera permission for 3D SLAM", 0f, 0f, 0f)
+      viewModel.updateArTelemetry(false, "Grant Camera permission", 0f, 0f, 0f, 0, 0)
       return
     }
 
@@ -152,14 +162,17 @@ class MainActivity : ComponentActivity() {
             depthMode = Config.DepthMode.RAW_DEPTH_ONLY
             renderer.useRawDepth = true
             viewModel.updateDepthModeLabel("16-bit Raw Depth")
+            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.RAW_DEPTH_ONLY")
           } else if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
             depthMode = Config.DepthMode.AUTOMATIC
             renderer.useRawDepth = true
             viewModel.updateDepthModeLabel("Auto Depth")
+            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.AUTOMATIC")
           } else {
             depthMode = Config.DepthMode.DISABLED
             renderer.useRawDepth = false
             viewModel.updateDepthModeLabel("SLAM Sparse Cloud")
+            TricorderDiagnostics.warn("ARCore", "Depth API unsupported; using SLAM sparse cloud")
           }
         }
         session.configure(config)
@@ -176,7 +189,8 @@ class MainActivity : ComponentActivity() {
       renderer.displayRotation = rot
       arSession?.resume()
     } catch (e: Throwable) {
-      viewModel.updateArTelemetry(false, "ARCore error: ${e.javaClass.simpleName}", 0f, 0f, 0f)
+      TricorderDiagnostics.error("ARCore", "Failed to start ARCore session", e)
+      viewModel.updateArTelemetry(false, "ARCore error: ${e.javaClass.simpleName}", 0f, 0f, 0f, 0, 0)
     }
   }
 }

@@ -3,8 +3,14 @@ package com.daveshap.tricorder.model
 import kotlin.math.ln
 
 enum class ViewMode(val label: String) {
-  AR_XRAY("AR X-RAY"),
-  DOLLHOUSE_3D("3D MAP")
+  SPLIT_DUAL("SPLIT"),
+  AR_XRAY("CV FULL"),
+  DOLLHOUSE_3D("3D FULL")
+}
+
+enum class CvVisualStyle(val label: String) {
+  COLOR_HUD("CV RGB"),
+  PHOSPHOR_GREEN("CV MONO")
 }
 
 enum class SensorLayer(
@@ -28,7 +34,6 @@ enum class SensorLayer(
       BLE -> (value - (-95f)) / ((-40f) - (-95f))
       EMF -> (value - 25f) / (120f - 25f)
       LUX -> {
-        // Log10 perceptual scaling from 1 lx to ~2000 lx
         val clamped = value.coerceAtLeast(1f)
         (ln(clamped) / ln(2000f))
       }
@@ -92,17 +97,21 @@ data class LiveSensorSnapshot(
 )
 
 data class TricorderUiState(
-  val viewMode: ViewMode = ViewMode.AR_XRAY,
+  val viewMode: ViewMode = ViewMode.SPLIT_DUAL,
+  val cvStyle: CvVisualStyle = CvVisualStyle.COLOR_HUD,
+  val followPhoneIn3d: Boolean = true,
   val activeLayer: SensorLayer = SensorLayer.WIFI,
   val isRecording: Boolean = true,
   val showStructure: Boolean = true,
   val showSensors: Boolean = true,
   val sliceCeilingMeters: Float = 3.0f,
   val sliceEnabled: Boolean = false,
-  val selectedWifiBssid: String? = null, // null = strongest overall Wi-Fi
+  val selectedWifiBssid: String? = null,
   val trackingStatus: String = "Initializing ARCore...",
   val isTracking: Boolean = false,
   val depthModeLabel: String = "Checking Depth...",
+  val cvFeatureCount: Int = 0,
+  val renderFps: Int = 0,
   val poseX: Float = 0f,
   val poseY: Float = 0f,
   val poseZ: Float = 0f,
@@ -112,10 +121,6 @@ data class TricorderUiState(
   val exportMessage: String? = null
 )
 
-/**
- * Google Turbo perceptual scientific colormap (polynomial approximation).
- * Maps [0..1] -> RGB [0..1] smoothly from deep indigo/blue -> cyan -> green -> yellow -> red.
- */
 object ScientificColorMap {
   fun turboRgb(tIn: Float, out: FloatArray, offset: Int = 0) {
     val x = tIn.coerceIn(0f, 1f)
