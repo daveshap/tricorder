@@ -13,6 +13,21 @@ enum class CvVisualStyle(val label: String) {
   PHOSPHOR_GREEN("CV MONO")
 }
 
+enum class CameraDriveMode(val label: String) {
+  CHASE_LAKITU("CHASE"),
+  FREE_ORBIT("ORBIT")
+}
+
+enum class SurfaceRenderMode(val label: String) {
+  SOLID_MESH("SOLID"),
+  POINT_CLOUD("DOTS")
+}
+
+enum class SensorFieldMode(val label: String) {
+  IMPUTED_HEATMAP("HEATMAP"),
+  RAW_READINGS("RAW PTS")
+}
+
 enum class SensorLayer(
   val shortLabel: String,
   val fullTitle: String,
@@ -25,7 +40,7 @@ enum class SensorLayer(
   EMF("EMF 3D", "Uncalibrated Magnetic Flux", "μT", "25 μT", "120+ μT"),
   LUX("LUX", "Ambient Illuminance", "lx", "1 lx", "1500+ lx"),
   PRESSURE("BARO", "Micro-Barometric Gradient", "hPa", "-0.6 hPa", "+0.6 hPa"),
-  GNSS("GNSS", "Satellite Carrier-to-Noise", "dB-Hz", "12 dB-Hz", "45 dB-Hz");
+  GNSS("GNSS", "Satellite / Cellular RF", "dB-Hz", "12 dB-Hz", "45 dB-Hz");
 
   fun normalize(value: Float, baselinePressureHpa: Float = 1013.25f): Float {
     if (!value.isFinite()) return 0f
@@ -64,6 +79,22 @@ data class WifiNetworkSummary(
     get() = if (ssid.isNotBlank()) "$ssid ($bandLabel)" else "$bssid ($bandLabel)"
 }
 
+data class SavedScanSummary(
+  val id: String,
+  val timestampLabel: String,
+  val customLabel: String,
+  val structureCount: Int,
+  val sensorCount: Int,
+  val hasGpsMetadata: Boolean,
+  val latitude: Double = Double.NaN,
+  val longitude: Double = Double.NaN,
+  val elevationMeters: Double = Double.NaN,
+  val fileSizeBytes: Long = 0L
+) {
+  val displayTitle: String
+    get() = if (customLabel.isNotBlank()) "$customLabel ($timestampLabel)" else timestampLabel
+}
+
 data class LiveSensorSnapshot(
   val wifiConnectedSsid: String = "",
   val wifiRssiDbm: Float = Float.NaN,
@@ -92,6 +123,7 @@ data class LiveSensorSnapshot(
   val gnssSatellitesVisible: Int = 0,
   val latitude: Double = Double.NaN,
   val longitude: Double = Double.NaN,
+  val altitudeMeters: Double = Double.NaN,
   val gpsAccuracyMeters: Float = Float.NaN,
   val cellularDbm: Float = Float.NaN
 )
@@ -99,9 +131,12 @@ data class LiveSensorSnapshot(
 data class TricorderUiState(
   val viewMode: ViewMode = ViewMode.SPLIT_DUAL,
   val cvStyle: CvVisualStyle = CvVisualStyle.COLOR_HUD,
-  val followPhoneIn3d: Boolean = true,
+  val cameraDriveMode: CameraDriveMode = CameraDriveMode.CHASE_LAKITU,
+  val surfaceMode: SurfaceRenderMode = SurfaceRenderMode.SOLID_MESH,
+  val sensorFieldMode: SensorFieldMode = SensorFieldMode.IMPUTED_HEATMAP,
   val activeLayer: SensorLayer = SensorLayer.WIFI,
   val isRecording: Boolean = true,
+  val viewingSavedScanTitle: String? = null,
   val showStructure: Boolean = true,
   val showSensors: Boolean = true,
   val sliceCeilingMeters: Float = 3.0f,
@@ -109,6 +144,7 @@ data class TricorderUiState(
   val selectedWifiBssid: String? = null,
   val trackingStatus: String = "Initializing ARCore...",
   val isTracking: Boolean = false,
+  val fastSweepActive: Boolean = false,
   val depthModeLabel: String = "Checking Depth...",
   val cvFeatureCount: Int = 0,
   val renderFps: Int = 0,
@@ -116,7 +152,9 @@ data class TricorderUiState(
   val poseY: Float = 0f,
   val poseZ: Float = 0f,
   val structuralPointCount: Int = 0,
+  val surfaceTriangleCount: Int = 0,
   val sensorVoxelCount: Int = 0,
+  val savedScans: List<SavedScanSummary> = emptyList(),
   val sensors: LiveSensorSnapshot = LiveSensorSnapshot(),
   val exportMessage: String? = null
 )

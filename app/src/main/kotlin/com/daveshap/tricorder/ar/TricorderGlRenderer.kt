@@ -8,7 +8,9 @@ import android.os.SystemClock
 import com.daveshap.tricorder.diagnostics.TricorderDiagnostics
 import com.daveshap.tricorder.model.CvVisualStyle
 import com.daveshap.tricorder.model.LiveSensorSnapshot
+import com.daveshap.tricorder.model.SensorFieldMode
 import com.daveshap.tricorder.model.SensorLayer
+import com.daveshap.tricorder.model.SurfaceRenderMode
 import com.daveshap.tricorder.model.ViewMode
 import com.daveshap.tricorder.spatial.SpatialWorldStore
 import com.daveshap.tricorder.spatial.allocateDirectFloatBuffer
@@ -18,16 +20,16 @@ import com.google.ar.core.Pose
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import java.nio.FloatBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 /**
- * Dual-Viewport OpenGL ES 3.0 Renderer:
- * - SPLIT_DUAL:
- *     Top Window: Live Camera + Old-School CV Feature/Corner Reticles + Motion Trails + Depth Overlay
- *     Bottom Window: Live 3D Reconstruction (Walls + Volumetric Sensor Heatmap + 3D EMF Vectors + Camera Frustum)
- * - AR_XRAY: Fullscreen Live CV + Volumetric AR Overlay
- * - DOLLHOUSE_3D: Fullscreen Interactive 3D Map
+ * Dual-Viewport OpenGL ES 3.0 Renderer (v0.3):
+ * - Off-thread double-buffered Solid Surface Mesher + Shepard-Gaussian IDW Heatmap Extrapolator (locked 60 FPS)
+ * - Mario 64 Lakitu horizontal-heading chase camera + damped inertial free-orbit
+ * - Dynamic obstacle free-space ray carving (erases moving dogs/bystanders & fast-sweep ghosts)
  */
 class TricorderGlRenderer(
   private val worldStore: SpatialWorldStore,
@@ -35,6 +37,7 @@ class TricorderGlRenderer(
   private val latestSensorsProvider: () -> LiveSensorSnapshot,
   private val onFrameTelemetry: (
     isTracking: Boolean,
+    fastSweep: Boolean,
     status: String,
     px: Float,
     py: Float,
@@ -45,11 +48,10 @@ class TricorderGlRenderer(
 ) : GLSurfaceView.Renderer {
 
   companion object {
-    // Normalized vertical layout bounds in SPLIT_DUAL (OpenGL bottom=0, top=1)
-    const val SPLIT_MAP_BOTTOM_FRAC = 0.165f
+    const val SPLIT_MAP_BOTTOM_FRAC = 0.175f
     const val SPLIT_MAP_TOP_FRAC = 0.485f
     const val SPLIT_CV_BOTTOM_FRAC = 0.500f
-    const val SPLIT_CV_TOP_FRAC = 0.815f
+    const val SPLIT_CV_TOP_FRAC = 0.810f
     private const val MAX_CV_FEATURES = 1024
 
     private val BG_VERT_SHADER = """
@@ -75,7 +77,6 @@ class TricorderGlRenderer(
         vec3 cam = texture(uTexture, vTexCoord).rgb;
         if (uMonoPhosphor == 1) {
           float lum = dot(cam, vec3(0.299, 0.587, 0.114));
-          // Subtle CRT horizontal scanline modulation
           float scan = 0.92 + 0.08 * sin(gl_FragCoord.y * 1.6);
           vec3 phos = vec3(lum * 0.16, lum * 0.95, lum * 0.42) * scan;
           fragColor = vec4(phos, 1.0);
@@ -89,7 +90,7 @@ class TricorderGlRenderer(
       #version 300 es
       uniform mat4 uVP;
       uniform float uPointSize;
-      in vec4 aFeature; // xyz + confidence
+      in vec4 aFeature;
       out float vConf;
       void main() {
         gl_Position = uVP * vec4(aFeature.xyz, 1.0);
@@ -104,19 +105,48 @@ class TricorderGlRenderer(
       in float vConf;
       out vec4 fragColor;
       void main() {
-        vec2 uv = gl_PointCoord;
-        vec2 d = abs(uv - vec2(0.5));
-        // Classic 80s/90s CV corner target reticle: 4 corner L-brackets + 2px center lock dot
+        vec2 d = abs(gl_PointCoord - vec2(0.5));
         bool onOuterEdge = (d.x > 0.36 && d.x < 0.48) || (d.y > 0.36 && d.y < 0.48);
         bool inCornerQuadrant = (d.x > 0.18 && d.y > 0.18) && (d.x < 0.48 && d.y < 0.48);
         bool centerDot = (d.x < 0.08 && d.y < 0.08);
         if (!(onOuterEdge && inCornerQuadrant) && !centerDot) {
           discard;
         }
-        vec3 hiCol = vec3(0.22, 1.0, 0.35);  // Locked high-confidence SLAM feature
-        vec3 loCol = vec3(0.16, 0.85, 1.0);  // Candidate corner track
+        vec3 hiCol = vec3(0.22, 1.0, 0.35);
+        vec3 loCol = vec3(0.16, 0.85, 1.0);
         vec3 col = mix(loCol, hiCol, smoothstep(0.35, 0.75, vConf));
         fragColor = vec4(col, 0.95);
+      }
+    """.trimIndent()
+
+    private val SOLID_MESH_VERT_SHADER = """
+      #version 300 es
+      uniform mat4 uVP;
+      uniform float uAlpha;
+      in vec3 aPosition;
+      in vec3 aNormal;
+      in vec3 aColor;
+      out vec4 vColor;
+      void main() {
+        gl_Position = uVP * vec4(aPosition, 1.0);
+        // Two-sided Lambertian + hemisphere lighting so rooms read cleanly from both inside & outside!
+        vec3 lightDir1 = normalize(vec3(0.35, 0.85, 0.40));
+        vec3 lightDir2 = normalize(vec3(-0.55, 0.45, -0.70));
+        vec3 n = normalize(aNormal);
+        float diff1 = abs(dot(n, lightDir1));
+        float diff2 = abs(dot(n, lightDir2)) * 0.35;
+        float shade = clamp(0.34 + 0.56 * diff1 + diff2, 0.28, 1.12);
+        vColor = vec4(clamp(aColor * shade, 0.0, 1.0), uAlpha);
+      }
+    """.trimIndent()
+
+    private val SOLID_MESH_FRAG_SHADER = """
+      #version 300 es
+      precision mediump float;
+      in vec4 vColor;
+      out vec4 fragColor;
+      void main() {
+        fragColor = vColor;
       }
     """.trimIndent()
 
@@ -160,7 +190,7 @@ class TricorderGlRenderer(
         vec4 clip = uVP * vec4(aPosition, 1.0);
         gl_Position = clip;
         float dist = max(clip.w, 0.35);
-        gl_PointSize = clamp(uPointScale / dist, 6.0, 88.0);
+        gl_PointSize = clamp(uPointScale / dist, 6.0, 118.0);
         vColor = aColor;
       }
     """.trimIndent()
@@ -174,8 +204,8 @@ class TricorderGlRenderer(
         vec2 uv = (gl_PointCoord - vec2(0.5)) * 2.0;
         float r2 = dot(uv, uv);
         if (r2 > 1.0) discard;
-        float gaussian = exp(-2.8 * r2);
-        float coreBoost = smoothstep(0.35, 0.0, r2) * 0.25;
+        float gaussian = exp(-2.4 * r2);
+        float coreBoost = smoothstep(0.35, 0.0, r2) * 0.22;
         vec3 col = clamp(vColor.rgb + vec3(coreBoost), 0.0, 1.0);
         fragColor = vec4(col, vColor.a * gaussian);
       }
@@ -206,13 +236,16 @@ class TricorderGlRenderer(
 
   @Volatile var session: Session? = null
   @Volatile var displayRotation: Int = 0
-  @Volatile var useRawDepth: Boolean = false
+  @Volatile var useDepthApi: Boolean = false
 
   @Volatile var viewMode: ViewMode = ViewMode.SPLIT_DUAL
   @Volatile var cvStyle: CvVisualStyle = CvVisualStyle.COLOR_HUD
+  @Volatile var surfaceMode: SurfaceRenderMode = SurfaceRenderMode.SOLID_MESH
+  @Volatile var sensorFieldMode: SensorFieldMode = SensorFieldMode.IMPUTED_HEATMAP
   @Volatile var activeLayer: SensorLayer = SensorLayer.WIFI
   @Volatile var selectedWifiBssid: String? = null
   @Volatile var isRecording: Boolean = true
+  @Volatile var isViewingSavedScan: Boolean = false
   @Volatile var showStructure: Boolean = true
   @Volatile var showSensors: Boolean = true
   @Volatile var sliceEnabled: Boolean = false
@@ -227,7 +260,6 @@ class TricorderGlRenderer(
   private var cameraTextureId = -1
   private val depthExtractor = DepthPointExtractor()
 
-  // Fullscreen NDC quad for camera feed inside active glViewport
   private val quadCoords: FloatBuffer = allocateDirectFloatBuffer(8).apply {
     put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     flip()
@@ -235,46 +267,70 @@ class TricorderGlRenderer(
   private val quadTexCoords: FloatBuffer = allocateDirectFloatBuffer(8)
   private var texCoordsInitialized = false
 
-  // Live CV SLAM corner & optical-flow buffers
+  // Live CV corners & motion trails
   private val cvFeatureBuffer: FloatBuffer = allocateDirectFloatBuffer(MAX_CV_FEATURES * 4)
   private val cvTrailLineBuffer: FloatBuffer = allocateDirectFloatBuffer(MAX_CV_FEATURES * 2 * 6)
   private val prevFeaturePositions = HashMap<Int, FloatArray>(512)
   private var currentCvFeatureCount = 0
   private var currentCvTrailVertices = 0
 
-  // 3D world geometry & sensor buffers
-  private val structureBuffer: FloatBuffer = allocateDirectFloatBuffer(
-    SpatialWorldStore.MAX_STRUCTURE_VOXELS * SpatialWorldStore.STRUCT_FLOATS_PER_VERTEX
+  // Point-cloud structure buffer (for DOTS mode & sparse CV overlay)
+  private val structurePointBuffer: FloatBuffer = allocateDirectFloatBuffer(
+    SpatialWorldStore.MAX_STRUCTURE_SLOTS * SpatialWorldStore.STRUCT_POINT_FLOATS
   )
-  private var cachedStructureCount = 0
+  private var cachedStructurePointCount = 0
 
-  private val sensorPointBuffer: FloatBuffer = allocateDirectFloatBuffer(
-    SpatialWorldStore.MAX_SENSOR_VOXELS * SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX
+  // Double-buffered Solid Surface Mesh + Imputed Volumetric Heatmap (built off-GL-thread!)
+  private val bufferSwapLock = Any()
+  private val meshBuilderExecutor = Executors.newSingleThreadExecutor()
+  private val builderBusy = AtomicBoolean(false)
+  private var lastAsyncBuildMs = 0L
+
+  private var frontMeshBuffer: FloatBuffer = allocateDirectFloatBuffer(
+    SpatialWorldStore.MAX_MESH_VERTICES * SpatialWorldStore.MESH_FLOATS_PER_VERTEX
   )
-  private val emfVectorBuffer: FloatBuffer = allocateDirectFloatBuffer(
+  private var backMeshBuffer: FloatBuffer = allocateDirectFloatBuffer(
+    SpatialWorldStore.MAX_MESH_VERTICES * SpatialWorldStore.MESH_FLOATS_PER_VERTEX
+  )
+  @Volatile private var frontMeshVertexCount = 0
+
+  private var frontSensorBuffer: FloatBuffer = allocateDirectFloatBuffer(
+    SpatialWorldStore.MAX_IMPUTED_POINTS * SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX
+  )
+  private var backSensorBuffer: FloatBuffer = allocateDirectFloatBuffer(
+    SpatialWorldStore.MAX_IMPUTED_POINTS * SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX
+  )
+  private var frontEmfVectorBuffer: FloatBuffer = allocateDirectFloatBuffer(
     SpatialWorldStore.MAX_SENSOR_VOXELS * 12
   )
-  private var cachedSensorCount = 0
-  private var cachedEmfVectorVertices = 0
+  private var backEmfVectorBuffer: FloatBuffer = allocateDirectFloatBuffer(
+    SpatialWorldStore.MAX_SENSOR_VOXELS * 12
+  )
+  @Volatile private var frontSensorPointCount = 0
+  @Volatile private var frontEmfVectorVerts = 0
+
+  private var builtLayer: SensorLayer? = null
+  private var builtFieldMode: SensorFieldMode? = null
+  private var builtBssid: String? = null
+  private var builtSliceEnabled = false
+  private var builtSliceY = 3.0f
 
   private val trajectoryBuffer: FloatBuffer = allocateDirectFloatBuffer(
     SpatialWorldStore.MAX_TRAJECTORY_POINTS * 3
   )
-
   private lateinit var gridBuffer: FloatBuffer
   private var gridVertexCount = 0
-
-  // Generous 64-vertex capacity (384 floats) + bounds-checked writes so gizmo can NEVER overflow
   private val deviceGizmoBuffer: FloatBuffer = allocateDirectFloatBuffer(64 * 6)
 
-  // Compiled GL programs
+  // Shader programs
   private var bgProgram = 0
   private var cvCornerProgram = 0
+  private var solidMeshProgram = 0
   private var structPointProgram = 0
   private var sensorSphereProgram = 0
   private var lineProgram = 0
 
-  // Matrices
+  // Matrices & vectors
   private val arViewMatrix = FloatArray(16)
   private val arProjMatrix = FloatArray(16)
   private val arVpMatrix = FloatArray(16)
@@ -285,17 +341,15 @@ class TricorderGlRenderer(
 
   private val sensorVecLocal = FloatArray(3)
   private val sensorVecWorld = FloatArray(3)
+  private val forwardLocal = floatArrayOf(0f, 0f, -1f)
+  private val forwardWorld = FloatArray(3)
 
   private var frameCounter = 0
+  private var prevFrameTimeMs = SystemClock.elapsedRealtime()
   private var fpsFrames = 0
   private var fpsWindowStartMs = SystemClock.elapsedRealtime()
   private var measuredFps = 60
   private var loggedRenderErrorCount = 0
-
-  private var lastRebuiltLayer: SensorLayer? = null
-  private var lastRebuiltBssid: String? = null
-  private var lastSliceEnabled = false
-  private var lastSliceY = 3.0f
 
   fun notifyViewportChanged(rotation: Int, width: Int, height: Int) {
     displayRotation = rotation
@@ -303,6 +357,10 @@ class TricorderGlRenderer(
       surfaceWidth = width
       surfaceHeight = height
     }
+  }
+
+  fun forceImmediateRebuild() {
+    builtLayer = null
   }
 
   override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -320,13 +378,14 @@ class TricorderGlRenderer(
 
       bgProgram = compileProgram("bgProgram", BG_VERT_SHADER, BG_FRAG_SHADER)
       cvCornerProgram = compileProgram("cvCornerProgram", CV_CORNER_VERT_SHADER, CV_CORNER_FRAG_SHADER)
+      solidMeshProgram = compileProgram("solidMeshProgram", SOLID_MESH_VERT_SHADER, SOLID_MESH_FRAG_SHADER)
       structPointProgram = compileProgram("structPointProgram", STRUCT_VERT_SHADER, STRUCT_FRAG_SHADER)
       sensorSphereProgram = compileProgram("sensorSphereProgram", SENSOR_VERT_SHADER, SENSOR_FRAG_SHADER)
       lineProgram = compileProgram("lineProgram", LINE_VERT_SHADER, LINE_FRAG_SHADER)
 
       buildReferenceGrid()
       val rendererName = GLES30.glGetString(GLES30.GL_RENDERER) ?: "Unknown GPU"
-      TricorderDiagnostics.info("GLInit", "OpenGL ES 3.0 ready on $rendererName")
+      TricorderDiagnostics.info("GLInit", "OpenGL ES 3.0 v0.3 ready on $rendererName")
     } catch (t: Throwable) {
       TricorderDiagnostics.error("GLInit", "onSurfaceCreated failed", t)
     }
@@ -352,9 +411,11 @@ class TricorderGlRenderer(
   }
 
   private fun renderFrameInternal() {
-    // Measure real render FPS
-    fpsFrames++
     val nowMs = SystemClock.elapsedRealtime()
+    val dtSec = ((nowMs - prevFrameTimeMs) * 0.001f).coerceIn(0.002f, 0.1f)
+    prevFrameTimeMs = nowMs
+
+    fpsFrames++
     if (nowMs - fpsWindowStartMs >= 1000L) {
       measuredFps = ((fpsFrames * 1000L) / (nowMs - fpsWindowStartMs).coerceAtLeast(1L)).toInt()
       fpsFrames = 0
@@ -373,21 +434,20 @@ class TricorderGlRenderer(
     val mapTopY = if (mode == ViewMode.SPLIT_DUAL) (surfaceHeight * SPLIT_MAP_TOP_FRAC).toInt() else surfaceHeight
     val mapHeight = (mapTopY - mapBottomY).coerceAtLeast(1)
 
-    // Clear entire full-screen backing surface first
     GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
     GLES30.glViewport(0, 0, surfaceWidth, surfaceHeight)
     GLES30.glClearColor(0.025f, 0.035f, 0.06f, 1.0f)
     GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
-    // 1. Update ARCore session, SLAM pose, live CV corner tracks, Raw Depth & sensor fusion
+    // 1. Update ARCore session & dense 15 Hz fusion + dynamic obstacle ray carving
     val activeSession = session
     var currentPose: Pose? = null
     var displayPose: Pose? = null
     var isTracking = false
-    var statusText = "AR Session Initializing..."
+    var statusText = if (isViewingSavedScan) "VIEWING SAVED SCAN" else "AR Session Initializing..."
     var arFrame: Frame? = null
 
-    if (activeSession != null) {
+    if (activeSession != null && !isViewingSavedScan) {
       try {
         activeSession.setCameraTextureName(cameraTextureId)
         if (cvHeight != lastArGeomHeight || paneW != lastArGeomWidth || displayRotation != lastArRotation) {
@@ -415,19 +475,22 @@ class TricorderGlRenderer(
 
         val camera = frame.camera
         isTracking = camera.trackingState == TrackingState.TRACKING
-        statusText = if (isTracking) {
-          "6-DoF SLAM LOCKED"
-        } else {
-          "Move phone gently (${camera.trackingFailureReason})"
-        }
-
-        // Extract live CV SLAM corners & motion trails every frame for the CV window!
         updateLiveCvFeatures(frame)
 
         if (isTracking) {
           currentPose = camera.pose
           displayPose = camera.displayOrientedPose
-          orbitCamera.updateFollowTarget(displayPose.tx(), displayPose.ty(), displayPose.tz())
+
+          displayPose.rotateVector(forwardLocal, 0, forwardWorld, 0)
+          orbitCamera.stepFrame(
+            dtSec = dtSec,
+            hasLivePose = true,
+            phoneX = displayPose.tx(),
+            phoneY = displayPose.ty(),
+            phoneZ = displayPose.tz(),
+            lookWorldX = forwardWorld[0],
+            lookWorldZ = forwardWorld[2]
+          )
 
           camera.getViewMatrix(arViewMatrix, 0)
           camera.getProjectionMatrix(arProjMatrix, 0, 0.05f, 60.0f)
@@ -435,13 +498,26 @@ class TricorderGlRenderer(
 
           frameCounter++
           if (isRecording) {
-            if (frameCounter % 3 == 0) {
-              val extracted = depthExtractor.extractWorldPoints(frame, camera, useRawDepth)
+            // Dense 15 Hz depth extraction + dynamic moving-obstacle ray carving!
+            if (frameCounter % 2 == 0) {
+              val extracted = depthExtractor.extractWorldPoints(frame, camera, useDepthApi)
               if (extracted > 0) {
                 worldStore.addStructurePoints(depthExtractor.batchPoints, extracted)
               }
+              if (depthExtractor.hasValidCarveGrid) {
+                worldStore.carveDynamicObstacles(
+                  depthGrid = depthExtractor.carveDepthGrid,
+                  gridW = DepthPointExtractor.CARVE_GRID_W,
+                  gridH = DepthPointExtractor.CARVE_GRID_H,
+                  worldToCam = depthExtractor.worldToCameraMatrix,
+                  fxNorm = depthExtractor.fxNorm,
+                  fyNorm = depthExtractor.fyNorm,
+                  cxNorm = depthExtractor.cxNorm,
+                  cyNorm = depthExtractor.cyNorm
+                )
+              }
             }
-            if (frameCounter % 3 == 1) {
+            if (frameCounter % 3 == 0) {
               val snap = latestSensorsProvider()
               sensorVecLocal[0] = snap.emfSensorBx
               sensorVecLocal[1] = snap.emfSensorBy
@@ -459,43 +535,35 @@ class TricorderGlRenderer(
               )
             }
           }
+
+          statusText = if (depthExtractor.isFastSweep) {
+            "FAST SWEEP — STABILIZING"
+          } else {
+            "6-DoF SLAM LOCKED"
+          }
+        } else {
+          orbitCamera.stepFrame(dtSec, false, 0f, 0f, 0f, 0f, -1f)
+          statusText = "Move phone gently (${camera.trackingFailureReason})"
         }
       } catch (t: Throwable) {
+        orbitCamera.stepFrame(dtSec, false, 0f, 0f, 0f, 0f, -1f)
         if (loggedRenderErrorCount < 5) {
           loggedRenderErrorCount++
-          TricorderDiagnostics.warn("ARUpdate", "ARCore update warning: ${t.javaClass.simpleName}: ${t.message}")
+          TricorderDiagnostics.warn("ARUpdate", "ARCore update warning: ${t.javaClass.simpleName}")
         }
       }
+    } else {
+      orbitCamera.stepFrame(dtSec, false, 0f, 0f, 0f, 0f, -1f)
     }
 
-    // Sync world VBO buffers once per frame (shared across both viewports!)
+    // Sync fast point cloud buffer if needed & trigger async Solid Mesh / Imputed Heatmap worker!
     val sliceActive = sliceEnabled
     val sliceY = sliceCeilingMeters
-    val sliceChanged = (sliceActive != lastSliceEnabled) || (sliceY != lastSliceY)
-
-    if (showStructure && (worldStore.structureDirty || sliceChanged)) {
-      cachedStructureCount = worldStore.syncStructureBuffer(structureBuffer, sliceActive, sliceY)
+    if (worldStore.structureDirty || sliceActive != builtSliceEnabled || sliceY != builtSliceY) {
+      cachedStructurePointCount = worldStore.syncStructurePointBuffer(structurePointBuffer, sliceActive, sliceY)
     }
 
-    val layer = activeLayer
-    val bssid = selectedWifiBssid
-    if (showSensors && (worldStore.sensorDirty || layer != lastRebuiltLayer || bssid != lastRebuiltBssid || sliceChanged)) {
-      val (pts, vecs) = worldStore.buildSensorBuffers(
-        layer = layer,
-        selectedWifiBssid = bssid,
-        sliceEnabled = sliceActive,
-        sliceCeilingY = sliceY,
-        pointBuffer = sensorPointBuffer,
-        vectorLineBuffer = emfVectorBuffer
-      )
-      cachedSensorCount = pts
-      cachedEmfVectorVertices = vecs
-      lastRebuiltLayer = layer
-      lastRebuiltBssid = bssid
-    }
-
-    lastSliceEnabled = sliceActive
-    lastSliceY = sliceY
+    scheduleAsyncGeometryAndFieldRebuild(nowMs)
 
     // 2. Render CV Camera Viewport (in SPLIT_DUAL or AR_XRAY)
     if (mode == ViewMode.SPLIT_DUAL || mode == ViewMode.AR_XRAY) {
@@ -505,35 +573,32 @@ class TricorderGlRenderer(
       GLES30.glClearColor(0.02f, 0.04f, 0.05f, 1.0f)
       GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
-      if (arFrame != null && texCoordsInitialized && bgProgram != 0) {
+      if (arFrame != null && texCoordsInitialized && bgProgram != 0 && !isViewingSavedScan) {
         drawCameraBackground(monoPhosphor = (cvStyle == CvVisualStyle.PHOSPHOR_GREEN))
       }
 
-      if (isTracking) {
+      if (isTracking && !isViewingSavedScan) {
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         GLES30.glDepthMask(true)
 
-        // In fullscreen AR_XRAY mode, also overlay the 3D wall cloud & sensor splats onto live video
         if (mode == ViewMode.AR_XRAY) {
-          if (showStructure && cachedStructureCount > 0) {
-            drawStructurePoints(arVpMatrix, cachedStructureCount, pointScale = 9.0f, alpha = 0.55f)
+          if (showStructure) {
+            if (surfaceMode == SurfaceRenderMode.SOLID_MESH) {
+              drawSolidSurfaceMesh(arVpMatrix, alpha = 0.48f)
+            } else if (cachedStructurePointCount > 0) {
+              drawStructurePoints(arVpMatrix, cachedStructurePointCount, pointScale = 8.0f, alpha = 0.60f)
+            }
           }
           if (showSensors) {
-            if (cachedEmfVectorVertices > 0 && layer == SensorLayer.EMF) {
-              drawColoredLines(arVpMatrix, emfVectorBuffer, cachedEmfVectorVertices, lineWidth = 3.5f)
-            }
-            if (cachedSensorCount > 0) {
-              drawSensorVolumeSpheres(arVpMatrix, cachedSensorCount, spherePixelScale = 64.0f)
-            }
+            drawSensorOverlays(
+              vp = arVpMatrix,
+              sphereScale = if (sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP) 96.0f else 62.0f
+            )
           }
-        } else {
-          // In SPLIT_DUAL CV window: show crisp sparse depth lock points + old-school CV corner brackets + motion trails!
-          if (showStructure && cachedStructureCount > 0) {
-            drawStructurePoints(arVpMatrix, cachedStructureCount, pointScale = 5.0f, alpha = 0.42f)
-          }
+        } else if (showStructure && cachedStructurePointCount > 0) {
+          drawStructurePoints(arVpMatrix, cachedStructurePointCount, pointScale = 4.5f, alpha = 0.40f)
         }
 
-        // Draw 3D optical-flow feature trails + Old-School CV corner target reticles on top!
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         if (currentCvTrailVertices > 0) {
           drawColoredLines(arVpMatrix, cvTrailLineBuffer, currentCvTrailVertices, lineWidth = 2.2f)
@@ -545,7 +610,7 @@ class TricorderGlRenderer(
       GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
     }
 
-    // 3. Render Live 3D Map Reconstruction Viewport (in SPLIT_DUAL or DOLLHOUSE_3D)
+    // 3. Render Live 3D Reconstruction Viewport (in SPLIT_DUAL or DOLLHOUSE_3D)
     if (mode == ViewMode.SPLIT_DUAL || mode == ViewMode.DOLLHOUSE_3D) {
       GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
       GLES30.glViewport(insetPx, mapBottomY, paneW, mapHeight)
@@ -560,37 +625,39 @@ class TricorderGlRenderer(
       GLES30.glDepthMask(true)
 
       drawReferenceGrid(mapVpMatrix)
-      drawTrajectoryAndPhoneGizmo(mapVpMatrix, displayPose ?: currentPose)
+      drawTrajectoryAndPhoneGizmo(mapVpMatrix, if (isViewingSavedScan) null else (displayPose ?: currentPose))
 
-      if (showStructure && cachedStructureCount > 0) {
-        drawStructurePoints(
-          vp = mapVpMatrix,
-          count = cachedStructureCount,
-          pointScale = if (mode == ViewMode.SPLIT_DUAL) 10.0f else 14.0f,
-          alpha = 0.94f
-        )
+      if (showStructure) {
+        if (surfaceMode == SurfaceRenderMode.SOLID_MESH) {
+          drawSolidSurfaceMesh(mapVpMatrix, alpha = 0.96f)
+        } else if (cachedStructurePointCount > 0) {
+          drawStructurePoints(
+            vp = mapVpMatrix,
+            count = cachedStructurePointCount,
+            pointScale = if (mode == ViewMode.SPLIT_DUAL) 9.5f else 13.5f,
+            alpha = 0.94f
+          )
+        }
       }
 
       if (showSensors) {
-        if (cachedEmfVectorVertices > 0 && layer == SensorLayer.EMF) {
-          drawColoredLines(mapVpMatrix, emfVectorBuffer, cachedEmfVectorVertices, lineWidth = 3.5f)
+        val splatScale = when {
+          sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP && mode == ViewMode.SPLIT_DUAL -> 78.0f
+          sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP -> 108.0f
+          mode == ViewMode.SPLIT_DUAL -> 42.0f
+          else -> 58.0f
         }
-        if (cachedSensorCount > 0) {
-          drawSensorVolumeSpheres(
-            vp = mapVpMatrix,
-            count = cachedSensorCount,
-            spherePixelScale = if (mode == ViewMode.SPLIT_DUAL) 42.0f else 58.0f
-          )
-        }
+        drawSensorOverlays(mapVpMatrix, splatScale)
       }
 
       GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
     }
 
     val p = displayPose ?: currentPose
-    if (frameCounter % 4 == 0) {
+    if (frameCounter % 4 == 0 || isViewingSavedScan) {
       onFrameTelemetry(
         isTracking,
+        depthExtractor.isFastSweep,
         statusText,
         p?.tx() ?: 0f,
         p?.ty() ?: 0f,
@@ -598,6 +665,146 @@ class TricorderGlRenderer(
         currentCvFeatureCount,
         measuredFps
       )
+    }
+  }
+
+  private fun scheduleAsyncGeometryAndFieldRebuild(nowMs: Long) {
+    val reqLayer = activeLayer
+    val reqFieldMode = sensorFieldMode
+    val reqBssid = selectedWifiBssid
+    val reqSlice = sliceEnabled
+    val reqSliceY = sliceCeilingMeters
+
+    val settingsChanged = reqLayer != builtLayer ||
+      reqFieldMode != builtFieldMode ||
+      reqBssid != builtBssid ||
+      reqSlice != builtSliceEnabled ||
+      reqSliceY != builtSliceY
+
+    val needsWork = settingsChanged ||
+      (nowMs - lastAsyncBuildMs >= 260L && (worldStore.meshNeedsRebuild || worldStore.sensorDirty))
+
+    if (!needsWork || !builderBusy.compareAndSet(false, true)) return
+    lastAsyncBuildMs = nowMs
+
+    meshBuilderExecutor.execute {
+      try {
+        val meshVerts = worldStore.buildSolidSurfaceMesh(backMeshBuffer, reqSlice, reqSliceY)
+        val (sensorPts, emfVerts) = worldStore.buildSensorBuffers(
+          layer = reqLayer,
+          fieldMode = reqFieldMode,
+          selectedWifiBssid = reqBssid,
+          sliceEnabled = reqSlice,
+          sliceCeilingY = reqSliceY,
+          pointBuffer = backSensorBuffer,
+          vectorLineBuffer = backEmfVectorBuffer
+        )
+
+        synchronized(bufferSwapLock) {
+          val tmpMesh = frontMeshBuffer
+          frontMeshBuffer = backMeshBuffer
+          backMeshBuffer = tmpMesh
+          frontMeshVertexCount = meshVerts
+
+          val tmpSens = frontSensorBuffer
+          frontSensorBuffer = backSensorBuffer
+          backSensorBuffer = tmpSens
+          frontSensorPointCount = sensorPts
+
+          val tmpVec = frontEmfVectorBuffer
+          frontEmfVectorBuffer = backEmfVectorBuffer
+          backEmfVectorBuffer = tmpVec
+          frontEmfVectorVerts = emfVerts
+
+          builtLayer = reqLayer
+          builtFieldMode = reqFieldMode
+          builtBssid = reqBssid
+          builtSliceEnabled = reqSlice
+          builtSliceY = reqSliceY
+        }
+      } catch (t: Throwable) {
+        TricorderDiagnostics.error("AsyncBuilder", "Mesh/heatmap build error", t)
+      } finally {
+        builderBusy.set(false)
+      }
+    }
+  }
+
+  private fun drawSolidSurfaceMesh(vp: FloatArray, alpha: Float) {
+    if (solidMeshProgram == 0) return
+    synchronized(bufferSwapLock) {
+      val vertCount = frontMeshVertexCount
+      if (vertCount < 3) return
+
+      GLES30.glUseProgram(solidMeshProgram)
+      GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(solidMeshProgram, "uVP"), 1, false, vp, 0)
+      GLES30.glUniform1f(GLES30.glGetUniformLocation(solidMeshProgram, "uAlpha"), alpha)
+
+      if (alpha < 0.99f) {
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+      }
+
+      val stride = SpatialWorldStore.MESH_FLOATS_PER_VERTEX * 4
+      val posLoc = GLES30.glGetAttribLocation(solidMeshProgram, "aPosition")
+      val normLoc = GLES30.glGetAttribLocation(solidMeshProgram, "aNormal")
+      val colLoc = GLES30.glGetAttribLocation(solidMeshProgram, "aColor")
+
+      frontMeshBuffer.position(0)
+      GLES30.glEnableVertexAttribArray(posLoc)
+      GLES30.glVertexAttribPointer(posLoc, 3, GLES30.GL_FLOAT, false, stride, frontMeshBuffer)
+
+      frontMeshBuffer.position(3)
+      GLES30.glEnableVertexAttribArray(normLoc)
+      GLES30.glVertexAttribPointer(normLoc, 3, GLES30.GL_FLOAT, false, stride, frontMeshBuffer)
+
+      frontMeshBuffer.position(6)
+      GLES30.glEnableVertexAttribArray(colLoc)
+      GLES30.glVertexAttribPointer(colLoc, 3, GLES30.GL_FLOAT, false, stride, frontMeshBuffer)
+
+      GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, vertCount)
+
+      GLES30.glDisableVertexAttribArray(posLoc)
+      GLES30.glDisableVertexAttribArray(normLoc)
+      GLES30.glDisableVertexAttribArray(colLoc)
+      GLES30.glDisable(GLES30.GL_BLEND)
+    }
+  }
+
+  private fun drawSensorOverlays(vp: FloatArray, sphereScale: Float) {
+    synchronized(bufferSwapLock) {
+      if (frontEmfVectorVerts > 0 && activeLayer == SensorLayer.EMF) {
+        drawColoredLines(vp, frontEmfVectorBuffer, frontEmfVectorVerts, lineWidth = 3.5f)
+      }
+      val count = frontSensorPointCount
+      if (count <= 0 || sensorSphereProgram == 0) return
+
+      GLES30.glEnable(GLES30.GL_BLEND)
+      GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+      GLES30.glDepthMask(false)
+
+      GLES30.glUseProgram(sensorSphereProgram)
+      GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(sensorSphereProgram, "uVP"), 1, false, vp, 0)
+      GLES30.glUniform1f(GLES30.glGetUniformLocation(sensorSphereProgram, "uPointScale"), sphereScale)
+
+      val stride = SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX * 4
+      val posLoc = GLES30.glGetAttribLocation(sensorSphereProgram, "aPosition")
+      val colLoc = GLES30.glGetAttribLocation(sensorSphereProgram, "aColor")
+
+      frontSensorBuffer.position(0)
+      GLES30.glEnableVertexAttribArray(posLoc)
+      GLES30.glVertexAttribPointer(posLoc, 3, GLES30.GL_FLOAT, false, stride, frontSensorBuffer)
+
+      frontSensorBuffer.position(3)
+      GLES30.glEnableVertexAttribArray(colLoc)
+      GLES30.glVertexAttribPointer(colLoc, 4, GLES30.GL_FLOAT, false, stride, frontSensorBuffer)
+
+      GLES30.glDrawArrays(GLES30.GL_POINTS, 0, count)
+
+      GLES30.glDisableVertexAttribArray(posLoc)
+      GLES30.glDisableVertexAttribArray(colLoc)
+      GLES30.glDepthMask(true)
+      GLES30.glDisable(GLES30.GL_BLEND)
     }
   }
 
@@ -654,7 +861,6 @@ class TricorderGlRenderer(
           }
         }
 
-        // Prune lost feature IDs periodically
         if (prevFeaturePositions.size > 600) {
           val iter = prevFeaturePositions.keys.iterator()
           while (iter.hasNext()) {
@@ -732,52 +938,22 @@ class TricorderGlRenderer(
       GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
     }
 
-    val stride = SpatialWorldStore.STRUCT_FLOATS_PER_VERTEX * 4
+    val stride = SpatialWorldStore.STRUCT_POINT_FLOATS * 4
     val posLoc = GLES30.glGetAttribLocation(structPointProgram, "aPosition")
     val colLoc = GLES30.glGetAttribLocation(structPointProgram, "aColor")
 
-    structureBuffer.position(0)
+    structurePointBuffer.position(0)
     GLES30.glEnableVertexAttribArray(posLoc)
-    GLES30.glVertexAttribPointer(posLoc, 3, GLES30.GL_FLOAT, false, stride, structureBuffer)
+    GLES30.glVertexAttribPointer(posLoc, 3, GLES30.GL_FLOAT, false, stride, structurePointBuffer)
 
-    structureBuffer.position(3)
+    structurePointBuffer.position(3)
     GLES30.glEnableVertexAttribArray(colLoc)
-    GLES30.glVertexAttribPointer(colLoc, 3, GLES30.GL_FLOAT, false, stride, structureBuffer)
+    GLES30.glVertexAttribPointer(colLoc, 3, GLES30.GL_FLOAT, false, stride, structurePointBuffer)
 
     GLES30.glDrawArrays(GLES30.GL_POINTS, 0, count)
 
     GLES30.glDisableVertexAttribArray(posLoc)
     GLES30.glDisableVertexAttribArray(colLoc)
-    GLES30.glDisable(GLES30.GL_BLEND)
-  }
-
-  private fun drawSensorVolumeSpheres(vp: FloatArray, count: Int, spherePixelScale: Float) {
-    if (sensorSphereProgram == 0 || count <= 0) return
-    GLES30.glEnable(GLES30.GL_BLEND)
-    GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
-    GLES30.glDepthMask(false)
-
-    GLES30.glUseProgram(sensorSphereProgram)
-    GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(sensorSphereProgram, "uVP"), 1, false, vp, 0)
-    GLES30.glUniform1f(GLES30.glGetUniformLocation(sensorSphereProgram, "uPointScale"), spherePixelScale)
-
-    val stride = SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX * 4
-    val posLoc = GLES30.glGetAttribLocation(sensorSphereProgram, "aPosition")
-    val colLoc = GLES30.glGetAttribLocation(sensorSphereProgram, "aColor")
-
-    sensorPointBuffer.position(0)
-    GLES30.glEnableVertexAttribArray(posLoc)
-    GLES30.glVertexAttribPointer(posLoc, 3, GLES30.GL_FLOAT, false, stride, sensorPointBuffer)
-
-    sensorPointBuffer.position(3)
-    GLES30.glEnableVertexAttribArray(colLoc)
-    GLES30.glVertexAttribPointer(colLoc, 4, GLES30.GL_FLOAT, false, stride, sensorPointBuffer)
-
-    GLES30.glDrawArrays(GLES30.GL_POINTS, 0, count)
-
-    GLES30.glDisableVertexAttribArray(posLoc)
-    GLES30.glDisableVertexAttribArray(colLoc)
-    GLES30.glDepthMask(true)
     GLES30.glDisable(GLES30.GL_BLEND)
   }
 
@@ -855,7 +1031,6 @@ class TricorderGlRenderer(
         if (putColoredVertexSafe(deviceGizmoBuffer, worldCorners[i][0], worldCorners[i][1], worldCorners[i][2], 1f, 0.85f, 0.2f)) gizmoVerts++
         if (putColoredVertexSafe(deviceGizmoBuffer, worldCorners[next][0], worldCorners[next][1], worldCorners[next][2], 1f, 0.85f, 0.2f)) gizmoVerts++
       }
-      // Optical sightline vector extending 1.2m ahead of phone
       val lookTip = FloatArray(3)
       pose.transformPoint(floatArrayOf(0f, 0f, -1.2f), 0, lookTip, 0)
       if (putColoredVertexSafe(deviceGizmoBuffer, ox, oy, oz, 0.25f, 1f, 0.4f)) gizmoVerts++

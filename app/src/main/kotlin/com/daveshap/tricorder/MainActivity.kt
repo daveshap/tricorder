@@ -48,10 +48,11 @@ class MainActivity : ComponentActivity() {
       worldStore = viewModel.worldStore,
       orbitCamera = viewModel.orbitCamera,
       latestSensorsProvider = { viewModel.sensorCollector.latestSnapshot },
-      onFrameTelemetry = { tracking, status, px, py, pz, cvFeat, fps ->
-        viewModel.updateArTelemetry(tracking, status, px, py, pz, cvFeat, fps)
+      onFrameTelemetry = { tracking, fastSweep, status, px, py, pz, cvFeat, fps ->
+        viewModel.updateArTelemetry(tracking, fastSweep, status, px, py, pz, cvFeat, fps)
       }
     )
+    viewModel.onRequestRendererRefresh = { renderer.forceImmediateRebuild() }
 
     requestAllTricorderPermissionsIfNeeded()
 
@@ -77,15 +78,22 @@ class MainActivity : ComponentActivity() {
             renderer.notifyViewportChanged(rot, surface.width, surface.height)
           },
           onSetViewMode = viewModel::setViewMode,
+          onResetView = viewModel::resetAllViews,
+          onToggleCameraDriveMode = viewModel::toggleCameraDriveMode,
+          onToggleSurfaceMode = viewModel::toggleSurfaceMode,
+          onToggleSensorFieldMode = viewModel::toggleSensorFieldMode,
           onToggleCvStyle = viewModel::toggleCvStyle,
-          onToggleFollowPhone = viewModel::toggleFollowPhone,
           onSetLayer = viewModel::setActiveLayer,
           onSelectWifiBssid = viewModel::setSelectedWifiBssid,
           onToggleRecord = viewModel::toggleRecording,
+          onResumeLiveScan = viewModel::resumeLiveScanning,
           onToggleStructure = viewModel::toggleStructure,
           onToggleSlice = viewModel::toggleSlice,
           onSetSliceCeiling = viewModel::setSliceCeiling,
           onClearMap = viewModel::clearMap,
+          onSaveScan = viewModel::saveCurrentScan,
+          onLoadScan = viewModel::loadSavedScan,
+          onDeleteScan = viewModel::deleteSavedScan,
           onExportPly = { viewModel.exportAndSharePly(this) },
           onCopyLogs = { viewModel.copyLogsToClipboard(this) },
           onShareLogs = { viewModel.shareLogs(this) },
@@ -139,7 +147,7 @@ class MainActivity : ComponentActivity() {
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
       PackageManager.PERMISSION_GRANTED
     ) {
-      viewModel.updateArTelemetry(false, "Grant Camera permission", 0f, 0f, 0f, 0, 0)
+      viewModel.updateArTelemetry(false, false, "Grant Camera permission", 0f, 0f, 0f, 0, 0)
       return
     }
 
@@ -158,20 +166,21 @@ class MainActivity : ComponentActivity() {
           planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
           lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
 
-          if (session.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)) {
-            depthMode = Config.DepthMode.RAW_DEPTH_ONLY
-            renderer.useRawDepth = true
-            viewModel.updateDepthModeLabel("16-bit Raw Depth")
-            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.RAW_DEPTH_ONLY")
-          } else if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+          // Prefer AUTOMATIC dense Tensor depth first for fast, solid surface reconstruction!
+          if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
             depthMode = Config.DepthMode.AUTOMATIC
-            renderer.useRawDepth = true
-            viewModel.updateDepthModeLabel("Auto Depth")
-            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.AUTOMATIC")
+            renderer.useDepthApi = true
+            viewModel.updateDepthModeLabel("Dense Depth")
+            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.AUTOMATIC (dense depth)")
+          } else if (session.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)) {
+            depthMode = Config.DepthMode.RAW_DEPTH_ONLY
+            renderer.useDepthApi = true
+            viewModel.updateDepthModeLabel("Raw Depth")
+            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.RAW_DEPTH_ONLY")
           } else {
             depthMode = Config.DepthMode.DISABLED
-            renderer.useRawDepth = false
-            viewModel.updateDepthModeLabel("SLAM Sparse Cloud")
+            renderer.useDepthApi = false
+            viewModel.updateDepthModeLabel("SLAM Sparse")
             TricorderDiagnostics.warn("ARCore", "Depth API unsupported; using SLAM sparse cloud")
           }
         }
@@ -190,7 +199,7 @@ class MainActivity : ComponentActivity() {
       arSession?.resume()
     } catch (e: Throwable) {
       TricorderDiagnostics.error("ARCore", "Failed to start ARCore session", e)
-      viewModel.updateArTelemetry(false, "ARCore error: ${e.javaClass.simpleName}", 0f, 0f, 0f, 0, 0)
+      viewModel.updateArTelemetry(false, false, "ARCore error: ${e.javaClass.simpleName}", 0f, 0f, 0f, 0, 0)
     }
   }
 }

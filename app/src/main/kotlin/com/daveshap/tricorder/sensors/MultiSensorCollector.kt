@@ -101,6 +101,7 @@ class MultiSensorCollector(
   @Volatile private var gnssVisible = 0
   @Volatile private var gpsLat = Double.NaN
   @Volatile private var gpsLon = Double.NaN
+  @Volatile private var gpsAlt = Double.NaN
   @Volatile private var gpsAcc = Float.NaN
   @Volatile private var cellDbm = Float.NaN
   private var gnssRegistered = false
@@ -155,6 +156,7 @@ class MultiSensorCollector(
   private val locationListener = LocationListener { loc: Location ->
     gpsLat = loc.latitude
     gpsLon = loc.longitude
+    gpsAlt = if (loc.hasAltitude()) loc.altitude else Double.NaN
     gpsAcc = if (loc.hasAccuracy()) loc.accuracy else Float.NaN
   }
 
@@ -422,6 +424,7 @@ class MultiSensorCollector(
       gnssSatellitesVisible = gnssVisible,
       latitude = gpsLat,
       longitude = gpsLon,
+      altitudeMeters = gpsAlt,
       gpsAccuracyMeters = gpsAcc,
       cellularDbm = cellDbm
     )

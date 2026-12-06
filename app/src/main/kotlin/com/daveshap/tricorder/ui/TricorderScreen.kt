@@ -2,6 +2,7 @@ package com.daveshap.tricorder.ui
 
 import android.annotation.SuppressLint
 import android.opengl.GLSurfaceView
+import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import androidx.compose.foundation.background
@@ -26,6 +27,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -47,12 +52,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.daveshap.tricorder.ar.TricorderGlRenderer
 import com.daveshap.tricorder.diagnostics.DiagEntry
+import com.daveshap.tricorder.model.CameraDriveMode
 import com.daveshap.tricorder.model.CvVisualStyle
 import com.daveshap.tricorder.model.LiveSensorSnapshot
+import com.daveshap.tricorder.model.SavedScanSummary
 import com.daveshap.tricorder.model.ScientificColorMap
+import com.daveshap.tricorder.model.SensorFieldMode
 import com.daveshap.tricorder.model.SensorLayer
+import com.daveshap.tricorder.model.SurfaceRenderMode
 import com.daveshap.tricorder.model.TricorderUiState
 import com.daveshap.tricorder.model.ViewMode
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
 
@@ -74,15 +85,22 @@ fun TricorderScreen(
   renderer: TricorderGlRenderer,
   onGlSurfaceCreated: (GLSurfaceView) -> Unit,
   onSetViewMode: (ViewMode) -> Unit,
+  onResetView: () -> Unit,
+  onToggleCameraDriveMode: () -> Unit,
+  onToggleSurfaceMode: () -> Unit,
+  onToggleSensorFieldMode: () -> Unit,
   onToggleCvStyle: () -> Unit,
-  onToggleFollowPhone: () -> Unit,
   onSetLayer: (SensorLayer) -> Unit,
   onSelectWifiBssid: (String?) -> Unit,
   onToggleRecord: () -> Unit,
+  onResumeLiveScan: () -> Unit,
   onToggleStructure: () -> Unit,
   onToggleSlice: () -> Unit,
   onSetSliceCeiling: (Float) -> Unit,
   onClearMap: () -> Unit,
+  onSaveScan: (label: String, includeGps: Boolean) -> Unit,
+  onLoadScan: (scanId: String) -> Unit,
+  onDeleteScan: (scanId: String) -> Unit,
   onExportPly: () -> Unit,
   onCopyLogs: () -> Unit,
   onShareLogs: () -> Unit,
@@ -91,13 +109,17 @@ fun TricorderScreen(
 ) {
   var showWifiPicker by remember { mutableStateOf(false) }
   var showLogsDrawer by remember { mutableStateOf(false) }
+  var showScansDrawer by remember { mutableStateOf(false) }
 
   LaunchedEffect(
     state.viewMode,
     state.cvStyle,
+    state.surfaceMode,
+    state.sensorFieldMode,
     state.activeLayer,
     state.selectedWifiBssid,
     state.isRecording,
+    state.viewingSavedScanTitle,
     state.showStructure,
     state.showSensors,
     state.sliceEnabled,
@@ -105,9 +127,12 @@ fun TricorderScreen(
   ) {
     renderer.viewMode = state.viewMode
     renderer.cvStyle = state.cvStyle
+    renderer.surfaceMode = state.surfaceMode
+    renderer.sensorFieldMode = state.sensorFieldMode
     renderer.activeLayer = state.activeLayer
     renderer.selectedWifiBssid = state.selectedWifiBssid
     renderer.isRecording = state.isRecording
+    renderer.isViewingSavedScan = state.viewingSavedScanTitle != null
     renderer.showStructure = state.showStructure
     renderer.showSensors = state.showSensors
     renderer.sliceEnabled = state.sliceEnabled
@@ -125,7 +150,7 @@ fun TricorderScreen(
     val fullW = maxWidth
     val fullH = maxHeight
 
-    // 1. Single 60 FPS OpenGL ES 3.0 Surface rendering both CV Tracker & Live 3D Map
+    // 1. Single 60 FPS OpenGL ES 3.0 Surface with Pointer-ID-Safe Multi-Touch Navigation
     AndroidView(
       modifier = Modifier.fillMaxSize(),
       factory = { context ->
@@ -136,8 +161,10 @@ fun TricorderScreen(
           setRenderer(renderer)
           renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
 
+          var activePointerId = MotionEvent.INVALID_POINTER_ID
           var prevX = 0f
           var prevY = 0f
+          var prevMoveMs = 0L
           var prevFocusX = 0f
           var prevFocusY = 0f
           var gestureInMapZone = false
@@ -166,27 +193,90 @@ fun TricorderScreen(
             val mode = renderer.viewMode
             if (mode == ViewMode.AR_XRAY) return@setOnTouchListener false
 
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-              val yFracFromTop = event.y / view.height.coerceAtLeast(1).toFloat()
-              val mapTopFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC
-              val mapBotFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_BOTTOM_FRAC
-              gestureInMapZone = (mode == ViewMode.DOLLHOUSE_3D) ||
-                (yFracFromTop in mapTopFromTop..mapBotFromTop)
-              prevX = event.x
-              prevY = event.y
+            when (event.actionMasked) {
+              MotionEvent.ACTION_DOWN -> {
+                val yFracFromTop = event.y / view.height.coerceAtLeast(1).toFloat()
+                val mapTopFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC
+                val mapBotFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_BOTTOM_FRAC
+                gestureInMapZone = (mode == ViewMode.DOLLHOUSE_3D) ||
+                  (yFracFromTop in mapTopFromTop..mapBotFromTop)
+                if (gestureInMapZone) {
+                  activePointerId = event.getPointerId(0)
+                  prevX = event.x
+                  prevY = event.y
+                  prevMoveMs = SystemClock.elapsedRealtime()
+                  renderer.orbitCamera.onTouchBegin()
+                }
+              }
+
+              MotionEvent.ACTION_POINTER_DOWN -> {
+                // Re-anchor pointer baseline when a second finger touches down so no jump occurs!
+                if (gestureInMapZone && event.pointerCount > 0) {
+                  activePointerId = event.getPointerId(0)
+                  prevX = event.getX(0)
+                  prevY = event.getY(0)
+                  prevMoveMs = SystemClock.elapsedRealtime()
+                }
+              }
+
+              MotionEvent.ACTION_POINTER_UP -> {
+                // Critical fix: when one finger lifts after pinch/pan, switch cleanly to remaining finger!
+                if (gestureInMapZone) {
+                  val liftedIdx = event.actionIndex
+                  val liftedId = event.getPointerId(liftedIdx)
+                  if (liftedId == activePointerId) {
+                    val newIdx = if (liftedIdx == 0) 1 else 0
+                    if (newIdx < event.pointerCount) {
+                      activePointerId = event.getPointerId(newIdx)
+                      prevX = event.getX(newIdx)
+                      prevY = event.getY(newIdx)
+                      prevMoveMs = SystemClock.elapsedRealtime()
+                    }
+                  } else {
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx >= 0) {
+                      prevX = event.getX(idx)
+                      prevY = event.getY(idx)
+                      prevMoveMs = SystemClock.elapsedRealtime()
+                    }
+                  }
+                }
+              }
+
+              MotionEvent.ACTION_MOVE -> {
+                if (gestureInMapZone) {
+                  scaleDetector.onTouchEvent(event)
+                  if (!scaleDetector.isInProgress && event.pointerCount == 1) {
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx >= 0) {
+                      val x = event.getX(idx)
+                      val y = event.getY(idx)
+                      val now = SystemClock.elapsedRealtime()
+                      val dt = ((now - prevMoveMs) * 0.001f).coerceIn(0.005f, 0.08f)
+                      val dx = x - prevX
+                      val dy = y - prevY
+                      prevX = x
+                      prevY = y
+                      prevMoveMs = now
+                      renderer.orbitCamera.onOrbitDrag(dx, dy, dt)
+                    }
+                  }
+                }
+              }
+
+              MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (gestureInMapZone) {
+                  renderer.orbitCamera.onTouchEnd()
+                }
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                gestureInMapZone = false
+              }
             }
 
-            if (!gestureInMapZone) return@setOnTouchListener false
-
-            scaleDetector.onTouchEvent(event)
-            if (!scaleDetector.isInProgress && event.pointerCount == 1 && event.actionMasked == MotionEvent.ACTION_MOVE) {
-              val dx = event.x - prevX
-              val dy = event.y - prevY
-              prevX = event.x
-              prevY = event.y
-              renderer.orbitCamera.onOrbitDrag(dx, dy)
+            if (gestureInMapZone && event.actionMasked != MotionEvent.ACTION_MOVE) {
+              scaleDetector.onTouchEvent(event)
             }
-            true
+            gestureInMapZone
           }
 
           onGlSurfaceCreated(this)
@@ -194,7 +284,7 @@ fun TricorderScreen(
       }
     )
 
-    // 2. Dual-Viewport Instrument Frames & Inline Controls (in SPLIT_DUAL mode)
+    // 2. Dual-Viewport Instrument Frames (in SPLIT_DUAL mode)
     if (state.viewMode == ViewMode.SPLIT_DUAL) {
       val cvTop = fullH * (1f - TricorderGlRenderer.SPLIT_CV_TOP_FRAC)
       val cvHeight = fullH * (TricorderGlRenderer.SPLIT_CV_TOP_FRAC - TricorderGlRenderer.SPLIT_CV_BOTTOM_FRAC)
@@ -202,7 +292,6 @@ fun TricorderScreen(
       val mapHeight = fullH * (TricorderGlRenderer.SPLIT_MAP_TOP_FRAC - TricorderGlRenderer.SPLIT_MAP_BOTTOM_FRAC)
       val sidePad = fullW * 0.025f
 
-      // Upper Window Frame: Live CV Feature Tracker
       Box(
         modifier = Modifier
           .offset(x = sidePad, y = cvTop)
@@ -213,13 +302,13 @@ fun TricorderScreen(
         Row(
           modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0x99040A0E))
+            .background(Color(0xA6040A0E))
             .padding(horizontal = 8.dp, vertical = 4.dp),
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
           Text(
-            text = "CV FEED // ${state.cvFeatureCount} CORNERS • ${state.renderFps} FPS",
+            text = "CV // ${state.cvFeatureCount} CORNERS • ${state.renderFps} FPS",
             color = AccentGreen,
             fontSize = 9.5.sp,
             fontWeight = FontWeight.Bold,
@@ -240,7 +329,6 @@ fun TricorderScreen(
         }
       }
 
-      // Lower Window Frame: Real-Time 3D Volumetric Map
       Box(
         modifier = Modifier
           .offset(x = sidePad, y = mapTop)
@@ -251,23 +339,28 @@ fun TricorderScreen(
         Row(
           modifier = Modifier
             .fillMaxWidth()
-            .background(Color(0x99050B14))
+            .background(Color(0xA6050B14))
             .padding(horizontal = 8.dp, vertical = 4.dp),
           horizontalArrangement = Arrangement.SpaceBetween,
           verticalAlignment = Alignment.CenterVertically
         ) {
           Text(
-            text = "3D MAP // ${state.structuralPointCount} PTS • ${state.sensorVoxelCount} VOX",
+            text = "3D // ${state.structuralPointCount} VOX • ${state.surfaceTriangleCount / 1000}k TRI",
             color = AccentCyan,
             fontSize = 9.5.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
           )
-          Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             MiniPaneButton(
-              label = if (state.followPhoneIn3d) "FOLLOW: ON" else "FOLLOW: OFF",
-              accent = if (state.followPhoneIn3d) AccentAmber else TextDim,
-              onClick = onToggleFollowPhone
+              label = state.cameraDriveMode.label,
+              accent = if (state.cameraDriveMode == CameraDriveMode.CHASE_LAKITU) AccentGreen else AccentAmber,
+              onClick = onToggleCameraDriveMode
+            )
+            MiniPaneButton(
+              label = state.surfaceMode.label,
+              accent = AccentCyan,
+              onClick = onToggleSurfaceMode
             )
             MiniPaneButton(
               label = "⤢ FULL",
@@ -290,6 +383,8 @@ fun TricorderScreen(
       TopStatusCard(
         state = state,
         diagErrorCount = diagErrorCount,
+        onResumeLive = onResumeLiveScan,
+        onOpenScans = { showScansDrawer = true },
         onOpenLogs = { showLogsDrawer = true }
       )
 
@@ -337,7 +432,7 @@ fun TricorderScreen(
       }
     }
 
-    // 4. Bottom Control Deck
+    // 4. Bottom Control Deck (with Persistent RESET VIEW + Surface/Field toggles!)
     Column(
       modifier = Modifier
         .align(Alignment.BottomCenter)
@@ -353,10 +448,15 @@ fun TricorderScreen(
         Spacer(modifier = Modifier.height(4.dp))
       }
 
-      TurboColorScaleLegend(layer = state.activeLayer)
+      TurboColorScaleLegend(
+        layer = state.activeLayer,
+        fieldMode = state.sensorFieldMode,
+        onToggleFieldMode = onToggleSensorFieldMode
+      )
 
       Spacer(modifier = Modifier.height(5.dp))
 
+      // Sensor Layer Strip + Render Mode Chips
       Row(
         modifier = Modifier
           .fillMaxWidth()
@@ -371,27 +471,36 @@ fun TricorderScreen(
             onClick = { onSetLayer(layer) }
           )
         }
+        HudChip(
+          label = "SURF:${state.surfaceMode.label}",
+          active = state.surfaceMode == SurfaceRenderMode.SOLID_MESH,
+          accent = AccentGreen,
+          onClick = onToggleSurfaceMode
+        )
+        HudChip(
+          label = state.sensorFieldMode.label,
+          active = state.sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP,
+          accent = AccentAmber,
+          onClick = onToggleSensorFieldMode
+        )
       }
 
       Spacer(modifier = Modifier.height(5.dp))
 
+      // Persistent Primary Action Bar (Always keeps ⟳ VIEW accessible!)
       Row(
         modifier = Modifier
           .fillMaxWidth()
           .clip(RoundedCornerShape(10.dp))
           .background(HudBg)
           .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
-          .padding(horizontal = 6.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+          .padding(horizontal = 6.dp, vertical = 6.dp)
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        // Cycle / toggle view mode: SPLIT <-> CV FULL <-> 3D FULL
         HudChip(
-          label = when (state.viewMode) {
-            ViewMode.SPLIT_DUAL -> "VIEW: SPLIT"
-            ViewMode.AR_XRAY -> "VIEW: CV"
-            ViewMode.DOLLHOUSE_3D -> "VIEW: 3D"
-          },
+          label = state.viewMode.label,
           active = true,
           accent = AccentAmber,
           onClick = {
@@ -404,18 +513,30 @@ fun TricorderScreen(
           }
         )
 
+        // Persistent Reset View Button!
         HudChip(
-          label = if (state.isRecording) "REC ●" else "PAUSE",
+          label = "⟳ VIEW",
+          active = false,
+          accent = AccentCyan,
+          onClick = onResetView
+        )
+
+        HudChip(
+          label = when {
+            state.viewingSavedScanTitle != null -> "LIVE ▶"
+            state.isRecording -> "REC ●"
+            else -> "PAUSE"
+          },
           active = state.isRecording,
-          accent = if (state.isRecording) AccentGreen else AccentRed,
+          accent = if (state.isRecording) AccentGreen else AccentAmber,
           onClick = onToggleRecord
         )
 
         HudChip(
-          label = "WALLS",
-          active = state.showStructure,
-          accent = AccentCyan,
-          onClick = onToggleStructure
+          label = "SAVE",
+          active = false,
+          accent = AccentGreen,
+          onClick = { showScansDrawer = true }
         )
 
         HudChip(
@@ -423,6 +544,13 @@ fun TricorderScreen(
           active = state.sliceEnabled,
           accent = AccentAmber,
           onClick = onToggleSlice
+        )
+
+        HudChip(
+          label = "WALLS",
+          active = state.showStructure,
+          accent = AccentCyan,
+          onClick = onToggleStructure
         )
 
         HudChip(
@@ -441,7 +569,26 @@ fun TricorderScreen(
       }
     }
 
-    // 5. In-App Crash & Diagnostics Log Drawer
+    // 5. Privacy-First Save & Load Scans Drawer
+    if (showScansDrawer) {
+      ScansManagerOverlay(
+        savedScans = state.savedScans,
+        hasGpsFix = state.sensors.latitude.isFinite() && state.sensors.longitude.isFinite(),
+        currentStructCount = state.structuralPointCount,
+        currentSensorCount = state.sensorVoxelCount,
+        onSave = { label, includeGps ->
+          onSaveScan(label, includeGps)
+        },
+        onLoad = { id ->
+          onLoadScan(id)
+          showScansDrawer = false
+        },
+        onDelete = onDeleteScan,
+        onClose = { showScansDrawer = false }
+      )
+    }
+
+    // 6. Crash & GL Diagnostics Drawer
     if (showLogsDrawer) {
       DiagnosticsDrawerOverlay(
         logs = diagLogs,
@@ -455,11 +602,209 @@ fun TricorderScreen(
 }
 
 @Composable
+private fun ScansManagerOverlay(
+  savedScans: List<SavedScanSummary>,
+  hasGpsFix: Boolean,
+  currentStructCount: Int,
+  currentSensorCount: Int,
+  onSave: (String, Boolean) -> Unit,
+  onLoad: (String) -> Unit,
+  onDelete: (String) -> Unit,
+  onClose: () -> Unit
+) {
+  var customLabel by remember { mutableStateOf("") }
+  var includeGps by remember { mutableStateOf(false) } // Strictly OFF by default!
+  val previewTimestamp = remember {
+    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+  }
+
+  Box(
+    modifier = Modifier
+      .fillMaxSize()
+      .background(Color(0xF0040810))
+      .statusBarsPadding()
+      .navigationBarsPadding()
+      .padding(12.dp)
+  ) {
+    Column(modifier = Modifier.fillMaxSize()) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text(
+          text = "3D SCAN LIBRARY",
+          color = AccentCyan,
+          fontSize = 14.sp,
+          fontWeight = FontWeight.Bold,
+          fontFamily = FontFamily.Monospace
+        )
+        HudChip("CLOSE ✕", true, AccentGreen, onClose)
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
+
+      // Privacy-First Save Card
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(10.dp))
+          .background(Color(0xFF0A1424))
+          .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
+          .padding(10.dp)
+      ) {
+        Text(
+          text = "SAVE CURRENT SCAN ($currentStructCount solid vox • $currentSensorCount field vox)",
+          color = AccentGreen,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          fontFamily = FontFamily.Monospace
+        )
+        Text(
+          text = "Default ID: $previewTimestamp • Wi-Fi SSIDs & MACs are never stored.",
+          color = TextDim,
+          fontSize = 9.5.sp,
+          fontFamily = FontFamily.Monospace
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+
+        OutlinedTextField(
+          value = customLabel,
+          onValueChange = { customLabel = it },
+          modifier = Modifier.fillMaxWidth(),
+          singleLine = true,
+          placeholder = {
+            Text("Optional label (e.g. Upstairs Office)", color = TextDim, fontSize = 11.sp)
+          },
+          colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = TextPrimary,
+            unfocusedTextColor = TextPrimary,
+            focusedBorderColor = AccentCyan,
+            unfocusedBorderColor = Color(0x5556728C)
+          )
+        )
+
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { includeGps = !includeGps }
+            .padding(vertical = 2.dp),
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Checkbox(
+            checked = includeGps,
+            onCheckedChange = { includeGps = it },
+            colors = CheckboxDefaults.colors(checkedColor = AccentAmber)
+          )
+          Text(
+            text = if (hasGpsFix) {
+              "Optional: Include GPS coordinates & elevation (off by default)"
+            } else {
+              "Optional: Include GPS & elevation (no current GPS fix)"
+            },
+            color = TextPrimary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+          )
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+          HudChip(
+            label = "SAVE SCAN NOW",
+            active = true,
+            accent = AccentGreen,
+            onClick = {
+              onSave(customLabel, includeGps)
+              customLabel = ""
+            }
+          )
+        }
+      }
+
+      Spacer(modifier = Modifier.height(10.dp))
+
+      Text(
+        text = "SAVED SCANS (${savedScans.size})",
+        color = TextDim,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        fontFamily = FontFamily.Monospace
+      )
+      Spacer(modifier = Modifier.height(6.dp))
+
+      LazyColumn(
+        modifier = Modifier
+          .fillMaxSize()
+          .clip(RoundedCornerShape(8.dp))
+          .background(Color(0xFF070F1C))
+          .border(1.dp, Color(0x3329D9FF), RoundedCornerShape(8.dp))
+          .padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+      ) {
+        if (savedScans.isEmpty()) {
+          item {
+            Text(
+              text = "No saved scans yet.",
+              color = TextDim,
+              fontSize = 11.sp,
+              fontFamily = FontFamily.Monospace
+            )
+          }
+        } else {
+          items(savedScans, key = { it.id }) { item ->
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(7.dp))
+                .background(Color(0xFF0D182A))
+                .padding(8.dp),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically
+            ) {
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = item.displayTitle,
+                  color = TextPrimary,
+                  fontSize = 11.sp,
+                  fontWeight = FontWeight.Bold,
+                  fontFamily = FontFamily.Monospace
+                )
+                val gpsNote = if (item.hasGpsMetadata) {
+                  String.format(
+                    Locale.US,
+                    " • GPS(%.4f, %.4f, %.0fm)",
+                    item.latitude,
+                    item.longitude,
+                    if (item.elevationMeters.isFinite()) item.elevationMeters else 0.0
+                  )
+                } else {
+                  " • Private (No GPS)"
+                }
+                Text(
+                  text = "${item.structureCount} vox • ${item.sensorCount} sensors • ${item.fileSizeBytes / 1024} KB$gpsNote",
+                  color = TextDim,
+                  fontSize = 9.sp,
+                  fontFamily = FontFamily.Monospace
+                )
+              }
+              Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                HudChip("OPEN", true, AccentCyan) { onLoad(item.id) }
+                HudChip("DEL", false, AccentRed) { onDelete(item.id) }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+@Composable
 private fun MiniPaneButton(label: String, accent: Color, onClick: () -> Unit) {
   Box(
     modifier = Modifier
       .clip(RoundedCornerShape(4.dp))
-      .background(Color(0xAA0D1B2A))
+      .background(Color(0xB80D1B2A))
       .border(1.dp, accent.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
       .clickable(onClick = onClick)
       .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -478,6 +823,8 @@ private fun MiniPaneButton(label: String, accent: Color, onClick: () -> Unit) {
 private fun TopStatusCard(
   state: TricorderUiState,
   diagErrorCount: Int,
+  onResumeLive: () -> Unit,
+  onOpenScans: () -> Unit,
   onOpenLogs: () -> Unit
 ) {
   Row(
@@ -485,8 +832,12 @@ private fun TopStatusCard(
       .fillMaxWidth()
       .clip(RoundedCornerShape(9.dp))
       .background(HudBg)
-      .border(1.dp, HudBorder, RoundedCornerShape(9.dp))
-      .padding(horizontal = 9.dp, vertical = 5.dp),
+      .border(
+        1.dp,
+        if (state.fastSweepActive) AccentAmber else HudBorder,
+        RoundedCornerShape(9.dp)
+      )
+      .padding(horizontal = 8.dp, vertical = 5.dp),
     horizontalArrangement = Arrangement.SpaceBetween,
     verticalAlignment = Alignment.CenterVertically
   ) {
@@ -497,13 +848,20 @@ private fun TopStatusCard(
             .width(7.dp)
             .height(7.dp)
             .clip(RoundedCornerShape(4.dp))
-            .background(if (state.isTracking) AccentGreen else AccentAmber)
+            .background(
+              when {
+                state.viewingSavedScanTitle != null -> AccentCyan
+                state.fastSweepActive -> AccentAmber
+                state.isTracking -> AccentGreen
+                else -> AccentAmber
+              }
+            )
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
-          text = state.trackingStatus,
-          color = TextPrimary,
-          fontSize = 10.5.sp,
+          text = state.viewingSavedScanTitle?.let { "SAVED: $it" } ?: state.trackingStatus,
+          color = if (state.fastSweepActive) AccentAmber else TextPrimary,
+          fontSize = 10.sp,
           fontWeight = FontWeight.Bold,
           fontFamily = FontFamily.Monospace,
           maxLines = 1
@@ -512,25 +870,32 @@ private fun TopStatusCard(
       Text(
         text = String.format(
           Locale.US,
-          "XYZ(%+.2f, %+.2f, %+.2f)m • %s",
+          "XYZ(%+.2f, %+.2f, %+.2f)m • %s • %s",
           state.poseX,
           state.poseY,
           state.poseZ,
+          state.cameraDriveMode.label,
           state.depthModeLabel
         ),
         color = TextDim,
-        fontSize = 9.5.sp,
+        fontSize = 9.sp,
         fontFamily = FontFamily.Monospace,
         maxLines = 1
       )
     }
 
-    HudChip(
-      label = if (diagErrorCount > 0) "LOGS ($diagErrorCount)" else "LOGS",
-      active = diagErrorCount > 0,
-      accent = if (diagErrorCount > 0) AccentRed else AccentCyan,
-      onClick = onOpenLogs
-    )
+    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+      if (state.viewingSavedScanTitle != null) {
+        HudChip("LIVE ▶", true, AccentGreen, onResumeLive)
+      }
+      HudChip("SCANS (${state.savedScans.size})", false, AccentGreen, onOpenScans)
+      HudChip(
+        label = if (diagErrorCount > 0) "!$diagErrorCount" else "LOGS",
+        active = diagErrorCount > 0,
+        accent = if (diagErrorCount > 0) AccentRed else AccentCyan,
+        onClick = onOpenLogs
+      )
+    }
   }
 }
 
@@ -557,7 +922,7 @@ private fun DiagnosticsDrawerOverlay(
         verticalAlignment = Alignment.CenterVertically
       ) {
         Text(
-          text = "CRASH & GL DIAGNOSTICS (${logs.size})",
+          text = "DIAGNOSTICS (${logs.size})",
           color = AccentCyan,
           fontSize = 13.sp,
           fontWeight = FontWeight.Bold,
@@ -582,43 +947,32 @@ private fun DiagnosticsDrawerOverlay(
           .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
       ) {
-        if (logs.isEmpty()) {
-          item {
+        items(logs) { entry ->
+          val col = when (entry.level) {
+            "CRASH", "ERROR" -> AccentRed
+            "WARN" -> AccentAmber
+            else -> AccentGreen
+          }
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(6.dp))
+              .background(Color(0xFF0D1829))
+              .padding(6.dp)
+          ) {
             Text(
-              text = "No errors or logs recorded.",
-              color = TextDim,
-              fontSize = 11.sp,
+              text = "[${entry.timestamp}] ${entry.level} // ${entry.tag}",
+              color = col,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
               fontFamily = FontFamily.Monospace
             )
-          }
-        } else {
-          items(logs) { entry ->
-            val col = when (entry.level) {
-              "CRASH", "ERROR" -> AccentRed
-              "WARN" -> AccentAmber
-              else -> AccentGreen
-            }
-            Column(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .background(Color(0xFF0D1829))
-                .padding(6.dp)
-            ) {
-              Text(
-                text = "[${entry.timestamp}] ${entry.level} // ${entry.tag}",
-                color = col,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
-              )
-              Text(
-                text = entry.message,
-                color = TextPrimary,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-              )
-            }
+            Text(
+              text = entry.message,
+              color = TextPrimary,
+              fontSize = 10.sp,
+              fontFamily = FontFamily.Monospace
+            )
           }
         }
       }
@@ -793,7 +1147,11 @@ private fun WifiBssidFilterBar(
 }
 
 @Composable
-private fun TurboColorScaleLegend(layer: SensorLayer) {
+private fun TurboColorScaleLegend(
+  layer: SensorLayer,
+  fieldMode: SensorFieldMode,
+  onToggleFieldMode: () -> Unit
+) {
   val stops = remember {
     val tmp = FloatArray(3)
     (0..12).map { i ->
@@ -808,6 +1166,7 @@ private fun TurboColorScaleLegend(layer: SensorLayer) {
       .clip(RoundedCornerShape(7.dp))
       .background(HudBg)
       .border(1.dp, Color(0x3329D9FF), RoundedCornerShape(7.dp))
+      .clickable(onClick = onToggleFieldMode)
       .padding(horizontal = 9.dp, vertical = 4.dp)
   ) {
     Row(
@@ -816,7 +1175,7 @@ private fun TurboColorScaleLegend(layer: SensorLayer) {
     ) {
       Text(layer.legendMin, color = TextDim, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
       Text(
-        "${layer.fullTitle} (${layer.unit})",
+        "${layer.fullTitle} [${fieldMode.label}]",
         color = TextPrimary,
         fontSize = 9.sp,
         fontWeight = FontWeight.SemiBold,
