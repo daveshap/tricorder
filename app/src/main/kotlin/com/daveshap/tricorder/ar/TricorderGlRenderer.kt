@@ -6,6 +6,7 @@ import android.opengl.GLSurfaceView
 import android.opengl.Matrix
 import android.os.SystemClock
 import com.daveshap.tricorder.diagnostics.TricorderDiagnostics
+import com.daveshap.tricorder.model.CompiledScanReport
 import com.daveshap.tricorder.model.CvVisualStyle
 import com.daveshap.tricorder.model.LiveSensorSnapshot
 import com.daveshap.tricorder.model.ScanSessionMode
@@ -13,6 +14,7 @@ import com.daveshap.tricorder.model.SensorFieldMode
 import com.daveshap.tricorder.model.SensorLayer
 import com.daveshap.tricorder.model.SurfaceRenderMode
 import com.daveshap.tricorder.model.ViewMode
+import com.daveshap.tricorder.spatial.ScanCompiler
 import com.daveshap.tricorder.spatial.SpatialWorldStore
 import com.daveshap.tricorder.spatial.allocateDirectFloatBuffer
 import com.google.ar.core.Coordinates2d
@@ -26,13 +28,15 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.atan2
+import kotlin.math.sqrt
 
 /**
- * Dual-Viewport OpenGL ES 3.0 Renderer (v0.4):
- * - Resident GPU VBOs (`GL_ARRAY_BUFFER`) -> zero per-frame CPU->Vulkan staging copies
- * - Target 30 FPS frame pacer + automatic frame-time LOD governor
- * - 4x4 Bayer Dither X-Ray Wall Cutaway shader (walls behind POV become screen-door transparent!)
- * - Strict Read-Only Saved Scan Review + 4-DoF Monte Carlo Particle Filter relocalization
+ * Dual-Viewport & Analysis Studio OpenGL ES 3.0 Renderer (v0.5):
+ * - Resident GPU VBOs + 30 FPS Auto-LOD Governor
+ * - 4x4 Bayer X-Ray Wall Cutaway
+ * - True 3D Oriented Anisotropic Gaussian Surface Splats (`compiledSplatProgram` + baked AO)
+ * - 2D Orthographic Architectural Blueprint Floorplan Projection (`ViewMode.BLUEPRINT_2D`)
+ * - 3D Hotspot Peak/Min Beacons for Analysis Studio
  */
 class TricorderGlRenderer(
   private val worldStore: SpatialWorldStore,
@@ -61,7 +65,7 @@ class TricorderGlRenderer(
     const val SPLIT_CV_BOTTOM_FRAC = 0.500f
     const val SPLIT_CV_TOP_FRAC = 0.810f
     private const val MAX_CV_FEATURES = 1024
-    private const val TARGET_FRAME_MS = 33L // Smooth, cool 30 FPS target
+    private const val TARGET_FRAME_MS = 33L
 
     private val BG_VERT_SHADER = """
       #version 300 es
@@ -128,6 +132,48 @@ class TricorderGlRenderer(
       }
     """.trimIndent()
 
+    // True 3D Oriented Anisotropic Gaussian Surface Splat Shader (compiled offline!)
+    private val COMPILED_SPLAT_VERT_SHADER = """
+      #version 300 es
+      uniform mat4 uVP;
+      in vec3 aPosition;
+      in vec2 aUv;
+      in vec3 aColor;
+      out vec2 vUv;
+      out vec3 vColor;
+      out float vWorldY;
+      void main() {
+        gl_Position = uVP * vec4(aPosition, 1.0);
+        vUv = aUv;
+        vColor = aColor;
+        vWorldY = aPosition.y;
+      }
+    """.trimIndent()
+
+    private val COMPILED_SPLAT_FRAG_SHADER = """
+      #version 300 es
+      precision mediump float;
+      uniform int uSliceEnabled;
+      uniform float uSliceCeil;
+      uniform float uSliceFloor;
+      in vec2 vUv;
+      in vec3 vColor;
+      in float vWorldY;
+      out vec4 fragColor;
+      void main() {
+        if (uSliceEnabled == 1 && (vWorldY > uSliceCeil || vWorldY < uSliceFloor)) {
+          discard;
+        }
+        float r2 = dot(vUv, vUv);
+        if (r2 > 1.0) discard;
+        // Dense opaque Gaussian core + feathered border so neighboring 3D surface splats meld smoothly!
+        float g = exp(-1.95 * r2);
+        if (g < 0.22) discard;
+        vec3 col = vColor * (0.90 + 0.12 * g);
+        fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+      }
+    """.trimIndent()
+
     private val SOLID_MESH_VERT_SHADER = """
       #version 300 es
       uniform mat4 uVP;
@@ -150,7 +196,6 @@ class TricorderGlRenderer(
       }
     """.trimIndent()
 
-    // Includes 4x4 Bayer Dither X-Ray Cutaway for walls obstructing between viewport eye & POV!
     private val SOLID_MESH_FRAG_SHADER = """
       #version 300 es
       precision mediump float;
@@ -244,14 +289,19 @@ class TricorderGlRenderer(
       #version 300 es
       uniform mat4 uVP;
       uniform float uPointScale;
+      uniform int uOrthoMode;
       in vec3 aPosition;
       in vec4 aColor;
       out vec4 vColor;
       void main() {
         vec4 clip = uVP * vec4(aPosition, 1.0);
         gl_Position = clip;
-        float dist = max(clip.w, 0.35);
-        gl_PointSize = clamp(uPointScale / dist, 6.0, 68.0);
+        if (uOrthoMode == 1) {
+          gl_PointSize = uPointScale * 0.42;
+        } else {
+          float dist = max(clip.w, 0.35);
+          gl_PointSize = clamp(uPointScale / dist, 6.0, 68.0);
+        }
         vColor = aColor;
       }
     """.trimIndent()
@@ -309,8 +359,12 @@ class TricorderGlRenderer(
   @Volatile var showSensors: Boolean = true
   @Volatile var sliceEnabled: Boolean = false
   @Volatile var sliceCeilingMeters: Float = 3.0f
+  @Volatile var sliceFloorMeters: Float = -2.0f
 
-  // Latest live ARCore pose (untransformed) so user can trigger manual/particle relocalization anytime
+  // Optional 3D Peak / Min Hotspot Beacons set in Analysis Mode!
+  @Volatile var hotspotMaxPos: FloatArray? = null
+  @Volatile var hotspotMinPos: FloatArray? = null
+
   @Volatile var latestLiveX: Float = 0f
     private set
   @Volatile var latestLiveY: Float = 0f
@@ -329,25 +383,27 @@ class TricorderGlRenderer(
   private var cameraTextureId = -1
   private val depthExtractor = DepthPointExtractor()
 
-  // Resident GPU VBO handles (`GL_ARRAY_BUFFER`)
+  // Resident GPU VBOs
   private var gridVboId = 0
   private var meshVboId = 0
   private var structPointVboId = 0
+  private var compiledSplatVboId = 0
   private var sensorVboId = 0
   private var emfVectorVboId = 0
   private var trajectoryVboId = 0
 
   private var gpuMeshVertexCount = 0
   private var gpuStructPointCount = 0
+  private var gpuCompiledSplatVerts = 0
   private var gpuSensorPointCount = 0
   private var gpuEmfVectorVerts = 0
   private var gpuTrajectoryVerts = 0
 
   private var uploadedStructSeq = -1
   private var uploadedSensorSeq = -1
+  private var uploadedSplatSeq = -1
   private var uploadedTrajGen = -1
 
-  // Double-buffered staging buffers built on single background worker thread
   private val stagingLock = Any()
   private val builderExecutor = Executors.newSingleThreadExecutor()
   private val builderBusy = AtomicBoolean(false)
@@ -365,13 +421,18 @@ class TricorderGlRenderer(
   private val stagingEmfVecBuf: FloatBuffer = allocateDirectFloatBuffer(
     SpatialWorldStore.MAX_SENSOR_VOXELS * 12
   )
+  private val stagingCompiledSplatBuf: FloatBuffer = allocateDirectFloatBuffer(
+    ScanCompiler.MAX_SPLAT_VERTICES * ScanCompiler.SPLAT_FLOATS_PER_VERTEX
+  )
 
   private var stagedMeshVerts = 0
   private var stagedPointCount = 0
+  private var stagedCompiledSplatVerts = 0
   private var stagedSensorPts = 0
   private var stagedEmfVerts = 0
   private var readyStructSeq = 0
   private var readySensorSeq = 0
+  private var readySplatSeq = 0
 
   private var builtStructGen = -1
   private var builtSensorGen = -1
@@ -382,7 +443,6 @@ class TricorderGlRenderer(
   private var builtSliceY = 3.0f
   private var builtLodStride = 1
 
-  // Small dynamic buffers (< 20 KB) for live CV HUD & particles
   private val quadCoords: FloatBuffer = allocateDirectFloatBuffer(8).apply {
     put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f))
     flip()
@@ -402,18 +462,18 @@ class TricorderGlRenderer(
   private val trajectoryScratchBuf: FloatBuffer = allocateDirectFloatBuffer(
     SpatialWorldStore.MAX_TRAJECTORY_POINTS * 3
   )
-  private val deviceGizmoBuffer: FloatBuffer = allocateDirectFloatBuffer(64 * 6)
+  private val deviceGizmoBuffer: FloatBuffer = allocateDirectFloatBuffer(128 * 6)
   private var gridVertexCount = 0
 
   // Shader programs
   private var bgProgram = 0
   private var cvCornerProgram = 0
+  private var compiledSplatProgram = 0
   private var solidMeshProgram = 0
   private var structPointProgram = 0
   private var sensorSphereProgram = 0
   private var lineProgram = 0
 
-  // Matrices & scratch vectors
   private val arViewMatrix = FloatArray(16)
   private val arProjMatrix = FloatArray(16)
   private val arVpMatrix = FloatArray(16)
@@ -432,7 +492,6 @@ class TricorderGlRenderer(
   private val forwardMapWorld = FloatArray(3)
   private val mapPosePos = FloatArray(3)
 
-  // Adaptive 30 FPS Frame Pacer & Automatic LOD Governor
   private var frameCounter = 0
   private var prevFrameStartMs = SystemClock.elapsedRealtime()
   private var avgFrameWorkMs = 8.0f
@@ -448,6 +507,33 @@ class TricorderGlRenderer(
     if (width > 0 && height > 0) {
       surfaceWidth = width
       surfaceHeight = height
+    }
+  }
+
+  fun clearCompiledSplats() {
+    synchronized(stagingLock) {
+      stagedCompiledSplatVerts = 0
+      readySplatSeq++
+    }
+  }
+
+  fun compileCurrentScanAsync(onComplete: (CompiledScanReport) -> Unit) {
+    builderExecutor.execute {
+      try {
+        stagingCompiledSplatBuf.limit(stagingCompiledSplatBuf.capacity())
+        val output = ScanCompiler.compileIntoBuffer(worldStore, stagingCompiledSplatBuf)
+        synchronized(stagingLock) {
+          stagedCompiledSplatVerts = output.splatVertexCount
+          readySplatSeq++
+        }
+        TricorderDiagnostics.info(
+          "ScanCompiler",
+          "Compiled ${output.report.splatCount} 3D Gaussian splats in ${output.report.compileDurationMs}ms"
+        )
+        onComplete(output.report)
+      } catch (t: Throwable) {
+        TricorderDiagnostics.error("ScanCompiler", "Compile failed", t)
+      }
     }
   }
 
@@ -469,23 +555,25 @@ class TricorderGlRenderer(
       GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
       GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
 
-      // Allocate resident GPU VBOs!
-      val vbos = IntArray(6)
-      GLES30.glGenBuffers(6, vbos, 0)
+      val vbos = IntArray(7)
+      GLES30.glGenBuffers(7, vbos, 0)
       gridVboId = vbos[0]
       meshVboId = vbos[1]
       structPointVboId = vbos[2]
-      sensorVboId = vbos[3]
-      emfVectorVboId = vbos[4]
-      trajectoryVboId = vbos[5]
+      compiledSplatVboId = vbos[3]
+      sensorVboId = vbos[4]
+      emfVectorVboId = vbos[5]
+      trajectoryVboId = vbos[6]
 
       uploadedStructSeq = -1
       uploadedSensorSeq = -1
+      uploadedSplatSeq = -1
       uploadedTrajGen = -1
       forceImmediateRebuild()
 
       bgProgram = compileProgram("bgProgram", BG_VERT_SHADER, BG_FRAG_SHADER)
       cvCornerProgram = compileProgram("cvCornerProgram", CV_CORNER_VERT_SHADER, CV_CORNER_FRAG_SHADER)
+      compiledSplatProgram = compileProgram("compiledSplatProgram", COMPILED_SPLAT_VERT_SHADER, COMPILED_SPLAT_FRAG_SHADER)
       solidMeshProgram = compileProgram("solidMeshProgram", SOLID_MESH_VERT_SHADER, SOLID_MESH_FRAG_SHADER)
       structPointProgram = compileProgram("structPointProgram", STRUCT_VERT_SHADER, STRUCT_FRAG_SHADER)
       sensorSphereProgram = compileProgram("sensorSphereProgram", SENSOR_VERT_SHADER, SENSOR_FRAG_SHADER)
@@ -493,7 +581,7 @@ class TricorderGlRenderer(
 
       buildStaticReferenceGridVbo()
       val rendererName = GLES30.glGetString(GLES30.GL_RENDERER) ?: "Unknown GPU"
-      TricorderDiagnostics.info("GLInit", "OpenGL ES 3.0 v0.4 (GPU VBOs + 30FPS LOD) ready on $rendererName")
+      TricorderDiagnostics.info("GLInit", "OpenGL ES 3.0 v0.5 (Splats + Blueprint + VBOs) ready on $rendererName")
     } catch (t: Throwable) {
       TricorderDiagnostics.error("GLInit", "onSurfaceCreated failed", t)
     }
@@ -518,14 +606,12 @@ class TricorderGlRenderer(
       }
     }
 
-    // Measure actual CPU/GPU submission work time & update Adaptive LOD Governor
     val workElapsedMs = (SystemClock.elapsedRealtime() - frameStartMs).toFloat()
     avgFrameWorkMs = avgFrameWorkMs * 0.88f + workElapsedMs * 0.12f
 
     if (avgFrameWorkMs > 24.0f && lodStride < 3) {
       lodStride++
       smoothFramesUnderBudget = 0
-      TricorderDiagnostics.info("LODGov", "Stepped LOD stride to $lodStride (work=${avgFrameWorkMs.toInt()}ms)")
     } else if (avgFrameWorkMs < 10.5f && lodStride > 1) {
       smoothFramesUnderBudget++
       if (smoothFramesUnderBudget > 90) {
@@ -536,7 +622,6 @@ class TricorderGlRenderer(
       smoothFramesUnderBudget = 0
     }
 
-    // Pace cleanly to 30 FPS (33ms) so GPU/ISP stay cool and smooth
     val totalElapsed = SystemClock.elapsedRealtime() - frameStartMs
     val sleepMs = TARGET_FRAME_MS - totalElapsed
     if (sleepMs in 2L..28L) {
@@ -559,7 +644,9 @@ class TricorderGlRenderer(
     }
 
     val curSessionMode = sessionMode
-    val mode = if (curSessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
+    val mode = if (curSessionMode == ScanSessionMode.READ_ONLY_REVIEW &&
+      viewMode != ViewMode.BLUEPRINT_2D
+    ) {
       ViewMode.DOLLHOUSE_3D
     } else {
       viewMode
@@ -581,13 +668,13 @@ class TricorderGlRenderer(
     GLES30.glClearColor(0.025f, 0.035f, 0.06f, 1.0f)
     GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
-    // 1. ARCore Update (COMPLETELY SKIPPED in READ_ONLY_REVIEW!)
+    // 1. ARCore Update (Skipped completely in READ_ONLY_REVIEW / Analysis Studio!)
     val activeSession = session
     var displayPose: Pose? = null
     var isTracking = false
     var statusText = when (curSessionMode) {
-      ScanSessionMode.READ_ONLY_REVIEW -> "READ-ONLY SCAN REVIEW"
-      ScanSessionMode.RELOCALIZING_PARTICLES -> "RELOCALIZING (${relocalizer.convergencePct}%) — WALK & PAN"
+      ScanSessionMode.READ_ONLY_REVIEW -> "ANALYSIS STUDIO"
+      ScanSessionMode.RELOCALIZING_PARTICLES -> "RELOCALIZING (${relocalizer.convergencePct}%)"
       ScanSessionMode.LIVE_SCANNING -> "AR Session Initializing..."
     }
     var arFrame: Frame? = null
@@ -634,7 +721,6 @@ class TricorderGlRenderer(
           latestLiveZ = liveZ
           latestLiveYaw = atan2(-forwardLiveWorld[0], -forwardLiveWorld[2])
 
-          // Transform live pose & look vector into map space via relocalizer (identity on fresh scans!)
           relocalizer.transformPointToMap(liveX, liveY, liveZ, mapPosePos, 0)
           relocalizer.rotateVectorToMap(
             forwardLiveWorld[0],
@@ -651,7 +737,6 @@ class TricorderGlRenderer(
           frameCounter++
 
           if (curSessionMode == ScanSessionMode.RELOCALIZING_PARTICLES) {
-            // Step 4-DoF Monte Carlo Particle Filter!
             orbitCamera.stepFrame(dtSec, false, 0f, 0f, 0f, 0f, -1f)
             if (frameCounter % 2 == 0) {
               val extracted = depthExtractor.extractWorldPoints(frame, camera, useDepthApi)
@@ -667,14 +752,12 @@ class TricorderGlRenderer(
                   liveSensors = snap
                 )
                 if (locked) {
-                  TricorderDiagnostics.info("MCL", "Particle Filter converged & locked onto saved map!")
                   onRelocalizationConverged()
                 }
               }
             }
             statusText = "PARTICLE FILTER ${relocalizer.convergencePct}% — AIM AT WALLS/CORNERS"
           } else {
-            // Normal LIVE_SCANNING mode
             orbitCamera.stepFrame(
               dtSec = dtSec,
               hasLivePose = true,
@@ -746,21 +829,15 @@ class TricorderGlRenderer(
         }
       } catch (t: Throwable) {
         orbitCamera.stepFrame(dtSec, false, 0f, 0f, 0f, 0f, -1f)
-        if (loggedRenderErrorCount < 5) {
-          loggedRenderErrorCount++
-          TricorderDiagnostics.warn("ARUpdate", "ARCore warning: ${t.javaClass.simpleName}")
-        }
       }
     } else {
-      // READ_ONLY_REVIEW: purely step smooth free-orbit inertia!
       orbitCamera.stepFrame(dtSec, false, 0f, 0f, 0f, 0f, -1f)
     }
 
-    // Upload any newly completed background VBO buffers to GPU VRAM (zero work on unchanged frames!)
     uploadDirtyVbosIfNeeded()
     scheduleAsyncBuildIfNeeded(nowMs)
 
-    // 2. Render CV Camera Viewport (in SPLIT_DUAL or AR_XRAY, never in READ_ONLY_REVIEW)
+    // 2. Render CV Camera Viewport
     if ((mode == ViewMode.SPLIT_DUAL || mode == ViewMode.AR_XRAY) && curSessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
       GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
       GLES30.glViewport(insetPx, cvBottomY, paneW, cvHeight)
@@ -778,17 +855,10 @@ class TricorderGlRenderer(
 
         if (mode == ViewMode.AR_XRAY && curSessionMode == ScanSessionMode.LIVE_SCANNING) {
           if (showStructure) {
-            if (surfaceMode == SurfaceRenderMode.SOLID_MESH) {
-              drawSolidMeshVbo(arVpMatrix, alpha = 0.45f, cutaway = false)
-            } else {
-              drawStructPointsVbo(arVpMatrix, pointScale = 8.0f, alpha = 0.60f, cutaway = false)
-            }
+            drawActiveStructureRepresentation(arVpMatrix, alpha = 0.45f, cutaway = false, isSplit = false)
           }
           if (showSensors) {
-            drawSensorVbos(
-              vp = arVpMatrix,
-              sphereScale = if (sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP) 60.0f else 48.0f
-            )
+            drawSensorVbos(arVpMatrix, sphereScale = 56.0f, isOrtho = false)
           }
         }
 
@@ -803,26 +873,34 @@ class TricorderGlRenderer(
       GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
     }
 
-    // 3. Render 3D Reconstruction Viewport (with Bayer X-Ray Wall Cutaway!)
-    if (mode == ViewMode.SPLIT_DUAL || mode == ViewMode.DOLLHOUSE_3D) {
+    // 3. Render 3D / 2D Blueprint Viewport
+    if (mode == ViewMode.SPLIT_DUAL || mode == ViewMode.DOLLHOUSE_3D || mode == ViewMode.BLUEPRINT_2D) {
       GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
       GLES30.glViewport(insetPx, mapBottomY, paneW, mapHeight)
       GLES30.glScissor(insetPx, mapBottomY, paneW, mapHeight)
-      GLES30.glClearColor(0.035f, 0.055f, 0.09f, 1.0f)
+      if (mode == ViewMode.BLUEPRINT_2D) {
+        GLES30.glClearColor(0.02f, 0.055f, 0.11f, 1.0f)
+      } else {
+        GLES30.glClearColor(0.035f, 0.055f, 0.09f, 1.0f)
+      }
       GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
       val mapAspect = paneW.toFloat() / mapHeight.toFloat()
-      orbitCamera.computeViewProjection(
-        aspect = mapAspect,
-        outView = mapViewMatrix,
-        outProj = mapProjMatrix,
-        outVp = mapVpMatrix,
-        outEyePos = mapCamEye,
-        outTargetPos = mapFocusPos
-      )
+      val isOrtho = (mode == ViewMode.BLUEPRINT_2D)
+      if (isOrtho) {
+        orbitCamera.computeBlueprintOrthoProjection(mapAspect, mapViewMatrix, mapProjMatrix, mapVpMatrix)
+      } else {
+        orbitCamera.computeViewProjection(
+          aspect = mapAspect,
+          outView = mapViewMatrix,
+          outProj = mapProjMatrix,
+          outVp = mapVpMatrix,
+          outEyePos = mapCamEye,
+          outTargetPos = mapFocusPos
+        )
+      }
 
-      // When live scanning, cutaway clears everything between camera eye and your actual live POV!
-      val enableCutaway = (curSessionMode == ScanSessionMode.LIVE_SCANNING && isTracking)
+      val enableCutaway = (!isOrtho && curSessionMode == ScanSessionMode.LIVE_SCANNING && isTracking)
       if (enableCutaway) {
         mapFocusPos[0] = mapPosePos[0]
         mapFocusPos[1] = mapPosePos[1]
@@ -841,29 +919,29 @@ class TricorderGlRenderer(
       )
 
       if (showStructure) {
-        if (surfaceMode == SurfaceRenderMode.SOLID_MESH) {
-          drawSolidMeshVbo(mapVpMatrix, alpha = 0.96f, cutaway = enableCutaway)
-        } else {
-          drawStructPointsVbo(
-            vp = mapVpMatrix,
-            pointScale = if (mode == ViewMode.SPLIT_DUAL) 9.5f else 13.0f,
-            alpha = 0.94f,
-            cutaway = enableCutaway
-          )
-        }
+        drawActiveStructureRepresentation(
+          vp = mapVpMatrix,
+          alpha = 0.96f,
+          cutaway = enableCutaway,
+          isSplit = (mode == ViewMode.SPLIT_DUAL)
+        )
       }
 
       if (showSensors) {
         val splatScale = when {
+          isOrtho && sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP -> 64.0f
+          isOrtho -> 40.0f
           sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP && mode == ViewMode.SPLIT_DUAL -> 48.0f
           sensorFieldMode == SensorFieldMode.IMPUTED_HEATMAP -> 64.0f
           mode == ViewMode.SPLIT_DUAL -> 36.0f
           else -> 50.0f
         }
-        drawSensorVbos(mapVpMatrix, splatScale)
+        drawSensorVbos(mapVpMatrix, splatScale, isOrtho = isOrtho)
       }
 
-      // Draw swarming golden Monte Carlo pose hypotheses while relocalizing!
+      // Draw Analysis Hotspot Beacons (Peak = Magenta/Gold pillar, Min = Cyan pillar)
+      drawHotspotBeacons(mapVpMatrix)
+
       if (curSessionMode == ScanSessionMode.RELOCALIZING_PARTICLES && isTracking) {
         val pCount = relocalizer.writeParticleCloud(latestLiveX, latestLiveY, latestLiveZ, particleCloudBuffer)
         if (pCount > 0) {
@@ -897,8 +975,108 @@ class TricorderGlRenderer(
     }
   }
 
+  private fun drawActiveStructureRepresentation(
+    vp: FloatArray,
+    alpha: Float,
+    cutaway: Boolean,
+    isSplit: Boolean
+  ) {
+    when (surfaceMode) {
+      SurfaceRenderMode.COMPILED_SPLATS -> {
+        if (gpuCompiledSplatVerts >= 6) {
+          drawCompiledSplatsVbo(vp)
+        } else {
+          drawSolidMeshVbo(vp, alpha, cutaway)
+        }
+      }
+      SurfaceRenderMode.SOLID_MESH -> drawSolidMeshVbo(vp, alpha, cutaway)
+      SurfaceRenderMode.POINT_CLOUD -> drawStructPointsVbo(
+        vp = vp,
+        pointScale = if (isSplit) 9.5f else 13.0f,
+        alpha = alpha,
+        cutaway = cutaway
+      )
+    }
+  }
+
+  private fun drawCompiledSplatsVbo(vp: FloatArray) {
+    if (compiledSplatProgram == 0 || gpuCompiledSplatVerts < 6) return
+    GLES30.glUseProgram(compiledSplatProgram)
+    GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(compiledSplatProgram, "uVP"), 1, false, vp, 0)
+    GLES30.glUniform1i(GLES30.glGetUniformLocation(compiledSplatProgram, "uSliceEnabled"), if (sliceEnabled) 1 else 0)
+    GLES30.glUniform1f(GLES30.glGetUniformLocation(compiledSplatProgram, "uSliceCeil"), sliceCeilingMeters)
+    GLES30.glUniform1f(GLES30.glGetUniformLocation(compiledSplatProgram, "uSliceFloor"), sliceFloorMeters)
+
+    val stride = ScanCompiler.SPLAT_FLOATS_PER_VERTEX * 4
+    val posLoc = GLES30.glGetAttribLocation(compiledSplatProgram, "aPosition")
+    val uvLoc = GLES30.glGetAttribLocation(compiledSplatProgram, "aUv")
+    val colLoc = GLES30.glGetAttribLocation(compiledSplatProgram, "aColor")
+
+    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, compiledSplatVboId)
+    GLES30.glEnableVertexAttribArray(posLoc)
+    GLES30.glVertexAttribPointer(posLoc, 3, GLES30.GL_FLOAT, false, stride, 0)
+    GLES30.glEnableVertexAttribArray(uvLoc)
+    GLES30.glVertexAttribPointer(uvLoc, 2, GLES30.GL_FLOAT, false, stride, 12)
+    GLES30.glEnableVertexAttribArray(colLoc)
+    GLES30.glVertexAttribPointer(colLoc, 3, GLES30.GL_FLOAT, false, stride, 20)
+
+    GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, gpuCompiledSplatVerts)
+
+    GLES30.glDisableVertexAttribArray(posLoc)
+    GLES30.glDisableVertexAttribArray(uvLoc)
+    GLES30.glDisableVertexAttribArray(colLoc)
+    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+  }
+
+  private fun drawHotspotBeacons(vp: FloatArray) {
+    val maxP = hotspotMaxPos
+    val minP = hotspotMinPos
+    if (maxP == null && minP == null) return
+
+    deviceGizmoBuffer.clear()
+    var verts = 0
+
+    fun addBeacon(pos: FloatArray, r: Float, g: Float, b: Float) {
+      val x = pos[0]; val y = pos[1]; val z = pos[2]
+      // Vertical 0.85m flagpole + 3D cross marker
+      if (putColoredVertexSafe(deviceGizmoBuffer, x, y - 0.1f, z, r, g, b)) verts++
+      if (putColoredVertexSafe(deviceGizmoBuffer, x, y + 0.75f, z, 1f, 1f, 1f)) verts++
+      if (putColoredVertexSafe(deviceGizmoBuffer, x - 0.16f, y + 0.65f, z, r, g, b)) verts++
+      if (putColoredVertexSafe(deviceGizmoBuffer, x + 0.16f, y + 0.65f, z, r, g, b)) verts++
+      if (putColoredVertexSafe(deviceGizmoBuffer, x, y + 0.65f, z - 0.16f, r, g, b)) verts++
+      if (putColoredVertexSafe(deviceGizmoBuffer, x, y + 0.65f, z + 0.16f, r, g, b)) verts++
+    }
+
+    if (maxP != null && maxP.size >= 3) addBeacon(maxP, 1.0f, 0.25f, 0.35f) // Peak = Bright Red-Coral
+    if (minP != null && minP.size >= 3) addBeacon(minP, 0.15f, 0.85f, 1.0f) // Min = Ice Cyan
+
+    deviceGizmoBuffer.flip()
+    if (verts > 0) {
+      GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+      drawClientColoredLines(vp, deviceGizmoBuffer, verts, lineWidth = 4.5f)
+      GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+    }
+  }
+
   private fun uploadDirtyVbosIfNeeded() {
     synchronized(stagingLock) {
+      if (readySplatSeq != uploadedSplatSeq) {
+        gpuCompiledSplatVerts = stagedCompiledSplatVerts
+        if (stagedCompiledSplatVerts > 0) {
+          stagingCompiledSplatBuf.position(0)
+          stagingCompiledSplatBuf.limit(stagedCompiledSplatVerts * ScanCompiler.SPLAT_FLOATS_PER_VERTEX)
+          GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, compiledSplatVboId)
+          GLES30.glBufferData(
+            GLES30.GL_ARRAY_BUFFER,
+            stagedCompiledSplatVerts * ScanCompiler.SPLAT_FLOATS_PER_VERTEX * 4,
+            stagingCompiledSplatBuf,
+            GLES30.GL_STATIC_DRAW
+          )
+          GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        }
+        uploadedSplatSeq = readySplatSeq
+      }
+
       if (readyStructSeq != uploadedStructSeq) {
         gpuMeshVertexCount = stagedMeshVerts
         if (stagedMeshVerts > 0) {
@@ -1134,7 +1312,7 @@ class TricorderGlRenderer(
     GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
   }
 
-  private fun drawSensorVbos(vp: FloatArray, sphereScale: Float) {
+  private fun drawSensorVbos(vp: FloatArray, sphereScale: Float, isOrtho: Boolean) {
     if (gpuEmfVectorVerts > 0 && activeLayer == SensorLayer.EMF && lineProgram != 0) {
       GLES30.glUseProgram(lineProgram)
       GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(lineProgram, "uVP"), 1, false, vp, 0)
@@ -1160,6 +1338,7 @@ class TricorderGlRenderer(
     GLES30.glUseProgram(sensorSphereProgram)
     GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(sensorSphereProgram, "uVP"), 1, false, vp, 0)
     GLES30.glUniform1f(GLES30.glGetUniformLocation(sensorSphereProgram, "uPointScale"), sphereScale)
+    GLES30.glUniform1i(GLES30.glGetUniformLocation(sensorSphereProgram, "uOrthoMode"), if (isOrtho) 1 else 0)
 
     val stride = SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX * 4
     val posLoc = GLES30.glGetAttribLocation(sensorSphereProgram, "aPosition")
@@ -1256,18 +1435,12 @@ class TricorderGlRenderer(
     if (showGizmo) {
       deviceGizmoBuffer.clear()
       var gizmoVerts = 0
-      val ox = poseMapPos[0]
-      val oy = poseMapPos[1]
-      val oz = poseMapPos[2]
+      val ox = poseMapPos[0]; val oy = poseMapPos[1]; val oz = poseMapPos[2]
+      val lx = lookMapDir[0]; val ly = lookMapDir[1]; val lz = lookMapDir[2]
 
-      val lx = lookMapDir[0]
-      val ly = lookMapDir[1]
-      val lz = lookMapDir[2]
-
-      // Right = cross(look, worldUp)
       var rx = -lz
       var rz = lx
-      val rLen = kotlin.math.sqrt(rx * rx + rz * rz).coerceAtLeast(1e-4f)
+      val rLen = sqrt(rx * rx + rz * rz).coerceAtLeast(1e-4f)
       rx = (rx / rLen) * 0.12f
       rz = (rz / rLen) * 0.12f
       val uy = 0.16f
@@ -1309,14 +1482,12 @@ class TricorderGlRenderer(
 
     val posLoc = GLES30.glGetAttribLocation(structPointProgram, "aPosition")
     val colLoc = GLES30.glGetAttribLocation(structPointProgram, "aColor")
-
     buf.position(0)
     GLES30.glEnableVertexAttribArray(posLoc)
     GLES30.glVertexAttribPointer(posLoc, 3, GLES30.GL_FLOAT, false, 24, buf)
     buf.position(3)
     GLES30.glEnableVertexAttribArray(colLoc)
     GLES30.glVertexAttribPointer(colLoc, 3, GLES30.GL_FLOAT, false, 24, buf)
-
     GLES30.glDrawArrays(GLES30.GL_POINTS, 0, count)
     GLES30.glDisableVertexAttribArray(posLoc)
     GLES30.glDisableVertexAttribArray(colLoc)

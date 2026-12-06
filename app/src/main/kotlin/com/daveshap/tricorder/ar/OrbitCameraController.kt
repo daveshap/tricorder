@@ -210,6 +210,41 @@ class OrbitCameraController {
     }
   }
 
+  fun focusOnHotspot(x: Float, y: Float, z: Float) {
+    synchronized(lock) {
+      driveMode = CameraDriveMode.FREE_ORBIT
+      velYaw = 0f
+      velPitch = 0f
+      targetX = x
+      targetY = y
+      targetZ = z
+      distanceMeters = 2.6f
+      pitchRad = 0.58f
+    }
+  }
+
+  fun computeBlueprintOrthoProjection(
+    aspect: Float,
+    outView: FloatArray,
+    outProj: FloatArray,
+    outVp: FloatArray
+  ) {
+    synchronized(lock) {
+      val halfH = (distanceMeters * 0.85f).coerceIn(0.8f, 30f)
+      val halfW = halfH * aspect.coerceAtLeast(0.1f)
+      val upX = -sin(yawRad)
+      val upZ = -cos(yawRad)
+      Matrix.setLookAtM(
+        outView, 0,
+        targetX, targetY + 25f, targetZ,
+        targetX, targetY, targetZ,
+        upX, 0f, upZ
+      )
+      Matrix.orthoM(outProj, 0, -halfW, halfW, -halfH, halfH, 0.1f, 80f)
+      Matrix.multiplyMM(outVp, 0, outProj, 0, outView, 0)
+    }
+  }
+
   fun computeViewProjection(
     aspect: Float,
     outView: FloatArray,

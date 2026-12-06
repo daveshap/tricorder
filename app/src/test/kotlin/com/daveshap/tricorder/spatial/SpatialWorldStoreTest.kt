@@ -153,4 +153,28 @@ class SpatialWorldStoreTest {
     ScientificColorMap.turboRgb(0.7f, rgb, 0)
     assertTrue(rgb[0] in 0f..1f)
   }
+
+  @Test
+  fun `scan compiler generates 3D gaussian surface splats and channel hotspot stats`() {
+    val store = SpatialWorldStore()
+    val pts = floatArrayOf(
+      0.00f, 0.0f, -1.5f, 0.7f, 0.6f, 0.5f, 0f, 0f, 1f,
+      0.08f, 0.0f, -1.5f, 0.7f, 0.6f, 0.5f, 0f, 0f, 1f,
+      0.00f, 0.08f, -1.5f, 0.7f, 0.6f, 0.5f, 0f, 0f, 1f
+    )
+    store.addStructurePoints(pts, 3)
+    store.addStructurePoints(pts, 3)
+
+    store.recordSensorPoseSample(-1f, 0f, -1f, 0f, 0f, 30f, LiveSensorSnapshot(wifiRssiDbm = -78f))
+    store.recordSensorPoseSample(1f, 0f, -1f, 0f, 0f, 80f, LiveSensorSnapshot(wifiRssiDbm = -41f))
+
+    val splatBuf = allocateDirectFloatBuffer(256 * ScanCompiler.SPLAT_FLOATS_PER_VERTEX)
+    val compiled = ScanCompiler.compileIntoBuffer(store, splatBuf)
+
+    assertEquals(3, compiled.report.splatCount)
+    assertEquals(18, compiled.splatVertexCount)
+    val wifiStats = compiled.report.channelStats[SensorLayer.WIFI]!!
+    assertEquals(-78f, wifiStats.minVal, 0.1f)
+    assertEquals(-41f, wifiStats.maxVal, 0.1f)
+  }
 }

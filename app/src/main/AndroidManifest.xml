@@ -10,6 +10,9 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
 
+    <!-- Environmental Acoustic Spectrum (Hydrology / Wind / Bio-band FFT) -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- Bluetooth LE Low-Latency RSSI Mapping -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"

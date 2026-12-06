@@ -2,10 +2,19 @@ package com.daveshap.tricorder.model
 
 import kotlin.math.ln
 
+enum class AppGlobalMode(val code: String, val title: String, val subtitle: String) {
+  LAUNCH_DECK("DECK", "TRICORDER COMMAND DECK", "Select instrument division or open saved scan"),
+  INTERIOR("INT", "INTERIOR SPATIAL", "6-DoF SLAM • 3D Mesh/Splat • Wi-Fi / BLE / EMF / Lux / Baro"),
+  ANALYSIS("ANA", "SCAN ANALYSIS STUDIO", "Compiled 3D Gaussian Splats • 2D Blueprint • Hotspot Inspector"),
+  ENVIRONMENTAL("ENV", "ENVIRONMENTAL & TERRAIN", "GPS+Baro 3D Topo • 5G/GNSS • Strike/Dip Geology • Hydro/Bio FFT"),
+  MEDICAL("MED", "BIOMEDICAL PERIPHERALS", "Modular USB-C Ultrasound & BLE Biometric Telemetry Bus")
+}
+
 enum class ViewMode(val label: String) {
   SPLIT_DUAL("SPLIT"),
   AR_XRAY("CV FULL"),
-  DOLLHOUSE_3D("3D FULL")
+  DOLLHOUSE_3D("3D FULL"),
+  BLUEPRINT_2D("2D PLAN")
 }
 
 enum class CvVisualStyle(val label: String) {
@@ -19,6 +28,7 @@ enum class CameraDriveMode(val label: String) {
 }
 
 enum class SurfaceRenderMode(val label: String) {
+  COMPILED_SPLATS("SPLATS"),
   SOLID_MESH("SOLID"),
   POINT_CLOUD("DOTS")
 }
@@ -67,6 +77,23 @@ enum class SensorLayer(
     return raw.coerceIn(0f, 1f)
   }
 }
+
+data class ChannelStatsReport(
+  val layer: SensorLayer,
+  val sampleCount: Int,
+  val minVal: Float,
+  val meanVal: Float,
+  val maxVal: Float,
+  val minPos: FloatArray,
+  val maxPos: FloatArray
+)
+
+data class CompiledScanReport(
+  val splatCount: Int,
+  val compileDurationMs: Long,
+  val boundsSpanMeters: FloatArray, // widthX, heightY, depthZ
+  val channelStats: Map<SensorLayer, ChannelStatsReport>
+)
 
 data class WifiNetworkSummary(
   val ssid: String,
@@ -135,6 +162,7 @@ data class LiveSensorSnapshot(
 )
 
 data class TricorderUiState(
+  val globalMode: AppGlobalMode = AppGlobalMode.LAUNCH_DECK,
   val sessionMode: ScanSessionMode = ScanSessionMode.LIVE_SCANNING,
   val viewMode: ViewMode = ViewMode.SPLIT_DUAL,
   val cvStyle: CvVisualStyle = CvVisualStyle.COLOR_HUD,
@@ -143,11 +171,14 @@ data class TricorderUiState(
   val sensorFieldMode: SensorFieldMode = SensorFieldMode.IMPUTED_HEATMAP,
   val activeLayer: SensorLayer = SensorLayer.WIFI,
   val isRecording: Boolean = true,
+  val isCompilingScan: Boolean = false,
+  val compiledReport: CompiledScanReport? = null,
   val activeScanTitle: String? = null,
   val relocalizeProgressPct: Int = 0,
   val showStructure: Boolean = true,
   val showSensors: Boolean = true,
   val sliceCeilingMeters: Float = 3.0f,
+  val sliceFloorMeters: Float = -2.0f,
   val sliceEnabled: Boolean = false,
   val selectedWifiBssid: String? = null,
   val trackingStatus: String = "Initializing ARCore...",

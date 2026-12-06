@@ -255,6 +255,48 @@ class SpatialWorldStore {
     }
   }
 
+  /**
+   * Exports raw solid voxel arrays & sensor list snapshot for offline ScanCompiler (Gaussian Splats + Analytics).
+   */
+  data class RawScanDataSnapshot(
+    val count: Int,
+    val ix: IntArray,
+    val iy: IntArray,
+    val iz: IntArray,
+    val data9: FloatArray, // x,y,z, r,g,b, nx,ny,nz
+    val sensors: List<SensorVoxel>,
+    val baselinePressure: Float
+  )
+
+  fun snapshotForCompiler(): RawScanDataSnapshot = synchronized(lock) {
+    var solid = 0
+    for (s in 0 until highWaterSlots) {
+      if (structureOccupancy[s] >= SOLID_OCCUPANCY_THRESHOLD) solid++
+    }
+    val outIx = IntArray(solid)
+    val outIy = IntArray(solid)
+    val outIz = IntArray(solid)
+    val outData = FloatArray(solid * 9)
+    var w = 0
+    for (s in 0 until highWaterSlots) {
+      if (structureOccupancy[s] < SOLID_OCCUPANCY_THRESHOLD) continue
+      outIx[w] = structureIx[s]
+      outIy[w] = structureIy[s]
+      outIz[w] = structureIz[s]
+      System.arraycopy(structureData, s * 9, outData, w * 9, 9)
+      w++
+    }
+    RawScanDataSnapshot(
+      count = solid,
+      ix = outIx,
+      iy = outIy,
+      iz = outIz,
+      data9 = outData,
+      sensors = sensorVoxels.values.toList(),
+      baselinePressure = baselinePressureHpa
+    )
+  }
+
   fun clear() {
     synchronized(lock) {
       structureIndexByKey.clear()

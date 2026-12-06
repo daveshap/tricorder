@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.daveshap.tricorder.ar.TricorderGlRenderer
 import com.daveshap.tricorder.diagnostics.DiagEntry
+import com.daveshap.tricorder.model.AppGlobalMode
 import com.daveshap.tricorder.model.CameraDriveMode
 import com.daveshap.tricorder.model.CvVisualStyle
 import com.daveshap.tricorder.model.LiveSensorSnapshot
@@ -60,7 +61,6 @@ import com.daveshap.tricorder.model.ScanSessionMode
 import com.daveshap.tricorder.model.ScientificColorMap
 import com.daveshap.tricorder.model.SensorFieldMode
 import com.daveshap.tricorder.model.SensorLayer
-import com.daveshap.tricorder.model.SurfaceRenderMode
 import com.daveshap.tricorder.model.TricorderUiState
 import com.daveshap.tricorder.model.ViewMode
 import java.text.SimpleDateFormat
@@ -74,9 +74,15 @@ private val AccentCyan = Color(0xFF29D9FF)
 private val AccentAmber = Color(0xFFFFB74D)
 private val AccentGreen = Color(0xFF4ADE80)
 private val AccentRed = Color(0xFFFF5252)
+private val AccentCoral = Color(0xFFFF6B8B)
 private val TextPrimary = Color(0xFFEBF6FF)
 private val TextDim = Color(0xFF8AA4BC)
 
+/**
+ * Shared OpenGL 3D / Split / Blueprint Screen serving BOTH:
+ * - AppGlobalMode.INTERIOR (Live Dual-Viewport CV + 3D Mapper)
+ * - AppGlobalMode.ANALYSIS (Clean Post-Scan Analysis & 3D Gaussian Splat Studio)
+ */
 @SuppressLint("ClickableViewAccessibility", "UnusedBoxWithConstraintsScope")
 @Composable
 fun TricorderScreen(
@@ -85,10 +91,14 @@ fun TricorderScreen(
   diagErrorCount: Int,
   renderer: TricorderGlRenderer,
   onGlSurfaceCreated: (GLSurfaceView) -> Unit,
+  onReturnToDeck: () -> Unit,
+  onEnterAnalysisStudio: () -> Unit,
+  onRecompileSplats: () -> Unit,
+  onFocusHotspot: (isMax: Boolean) -> Unit,
   onSetViewMode: (ViewMode) -> Unit,
   onResetView: () -> Unit,
   onToggleCameraDriveMode: () -> Unit,
-  onToggleSurfaceMode: () -> Unit,
+  onCycleSurfaceMode: () -> Unit,
   onToggleSensorFieldMode: () -> Unit,
   onToggleCvStyle: () -> Unit,
   onSetLayer: (SensorLayer) -> Unit,
@@ -101,8 +111,8 @@ fun TricorderScreen(
   onSetSliceCeiling: (Float) -> Unit,
   onClearMap: () -> Unit,
   onSaveScan: (label: String, includeGps: Boolean) -> Unit,
-  onOpenScanReadOnly: (scanId: String) -> Unit,
-  onOpenScanAndContinue: (scanId: String) -> Unit,
+  onAnalyzeSavedScan: (scanId: String) -> Unit,
+  onContinueSavedScan: (scanId: String) -> Unit,
   onDeleteScan: (scanId: String) -> Unit,
   onExportPly: () -> Unit,
   onCopyLogs: () -> Unit,
@@ -112,7 +122,9 @@ fun TricorderScreen(
 ) {
   var showWifiPicker by remember { mutableStateOf(false) }
   var showLogsDrawer by remember { mutableStateOf(false) }
-  var showScansDrawer by remember { mutableStateOf(false) }
+  var showSaveModal by remember { mutableStateOf(false) }
+
+  val isAnalysisMode = state.globalMode == AppGlobalMode.ANALYSIS
 
   LaunchedEffect(
     state.sessionMode,
@@ -126,7 +138,8 @@ fun TricorderScreen(
     state.showStructure,
     state.showSensors,
     state.sliceEnabled,
-    state.sliceCeilingMeters
+    state.sliceCeilingMeters,
+    state.sliceFloorMeters
   ) {
     renderer.sessionMode = state.sessionMode
     renderer.viewMode = state.viewMode
@@ -140,6 +153,7 @@ fun TricorderScreen(
     renderer.showSensors = state.showSensors
     renderer.sliceEnabled = state.sliceEnabled
     renderer.sliceCeilingMeters = state.sliceCeilingMeters
+    renderer.sliceFloorMeters = state.sliceFloorMeters
   }
 
   LaunchedEffect(state.exportMessage) {
@@ -153,7 +167,7 @@ fun TricorderScreen(
     val fullW = maxWidth
     val fullH = maxHeight
 
-    // 1. OpenGL ES 3.0 Surface (GPU VBOs + 30 FPS Pacer + Pointer-Safe Multi-Touch)
+    // 1. OpenGL ES 3.0 Viewport
     AndroidView(
       modifier = Modifier.fillMaxSize(),
       factory = { context ->
@@ -193,7 +207,9 @@ fun TricorderScreen(
           )
 
           setOnTouchListener { view, event ->
-            val effectiveMode = if (renderer.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
+            val effectiveMode = if (renderer.sessionMode == ScanSessionMode.READ_ONLY_REVIEW &&
+              renderer.viewMode != ViewMode.BLUEPRINT_2D
+            ) {
               ViewMode.DOLLHOUSE_3D
             } else {
               renderer.viewMode
@@ -205,7 +221,7 @@ fun TricorderScreen(
                 val yFracFromTop = event.y / view.height.coerceAtLeast(1).toFloat()
                 val mapTopFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC
                 val mapBotFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_BOTTOM_FRAC
-                gestureInMapZone = (effectiveMode == ViewMode.DOLLHOUSE_3D) ||
+                gestureInMapZone = (effectiveMode == ViewMode.DOLLHOUSE_3D || effectiveMode == ViewMode.BLUEPRINT_2D) ||
                   (yFracFromTop in mapTopFromTop..mapBotFromTop)
                 if (gestureInMapZone) {
                   activePointerId = event.getPointerId(0)
@@ -270,9 +286,7 @@ fun TricorderScreen(
               }
 
               MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (gestureInMapZone) {
-                  renderer.orbitCamera.onTouchEnd()
-                }
+                if (gestureInMapZone) renderer.orbitCamera.onTouchEnd()
                 activePointerId = MotionEvent.INVALID_POINTER_ID
                 gestureInMapZone = false
               }
@@ -286,11 +300,14 @@ fun TricorderScreen(
 
           onGlSurfaceCreated(this)
         }
+      },
+      onRelease = { surface ->
+        surface.onPause()
       }
     )
 
-    // 2. Dual-Viewport Instrument Frames (when in SPLIT_DUAL and not Read-Only Review)
-    if (state.viewMode == ViewMode.SPLIT_DUAL && state.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
+    // 2. Dual-Viewport Frames in Live INT SPLIT_DUAL Mode
+    if (!isAnalysisMode && state.viewMode == ViewMode.SPLIT_DUAL && state.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
       val cvTop = fullH * (1f - TricorderGlRenderer.SPLIT_CV_TOP_FRAC)
       val cvHeight = fullH * (TricorderGlRenderer.SPLIT_CV_TOP_FRAC - TricorderGlRenderer.SPLIT_CV_BOTTOM_FRAC)
       val mapTop = fullH * (1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC)
@@ -313,29 +330,15 @@ fun TricorderScreen(
           verticalAlignment = Alignment.CenterVertically
         ) {
           Text(
-            text = String.format(
-              Locale.US,
-              "CV // %d CORNERS • %d FPS (%.1fms)",
-              state.cvFeatureCount,
-              state.renderFps,
-              state.frameTimeMs
-            ),
+            text = String.format(Locale.US, "CV // %d CORNERS • %d FPS (%.1fms)", state.cvFeatureCount, state.renderFps, state.frameTimeMs),
             color = AccentGreen,
             fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
           )
           Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            MiniPaneButton(
-              label = if (state.cvStyle == CvVisualStyle.PHOSPHOR_GREEN) "PHOSPHOR" else "RGB",
-              accent = AccentGreen,
-              onClick = onToggleCvStyle
-            )
-            MiniPaneButton(
-              label = "⤢ FULL",
-              accent = AccentCyan,
-              onClick = { onSetViewMode(ViewMode.AR_XRAY) }
-            )
+            MiniPaneButton(if (state.cvStyle == CvVisualStyle.PHOSPHOR_GREEN) "PHOSPHOR" else "RGB", AccentGreen, onToggleCvStyle)
+            MiniPaneButton("⤢ FULL", AccentCyan) { onSetViewMode(ViewMode.AR_XRAY) }
           }
         }
       }
@@ -370,22 +373,14 @@ fun TricorderScreen(
                 onClick = onToggleCameraDriveMode
               )
             }
-            MiniPaneButton(
-              label = state.surfaceMode.label,
-              accent = AccentCyan,
-              onClick = onToggleSurfaceMode
-            )
-            MiniPaneButton(
-              label = "⤢ FULL",
-              accent = AccentAmber,
-              onClick = { onSetViewMode(ViewMode.DOLLHOUSE_3D) }
-            )
+            MiniPaneButton(state.surfaceMode.label, AccentCyan, onCycleSurfaceMode)
+            MiniPaneButton("⤢ FULL", AccentAmber) { onSetViewMode(ViewMode.DOLLHOUSE_3D) }
           }
         }
       }
     }
 
-    // 3. Top Header + Read-Only / Relocalization Banner
+    // 3. Top Header: Clean Analysis Studio Inspector OR Live INT Telemetry Header!
     Column(
       modifier = Modifier
         .align(Alignment.TopCenter)
@@ -393,95 +388,74 @@ fun TricorderScreen(
         .statusBarsPadding()
         .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
-      TopStatusCard(
-        state = state,
-        diagErrorCount = diagErrorCount,
-        onOpenScans = { showScansDrawer = true },
-        onOpenLogs = { showLogsDrawer = true }
-      )
-
-      if (state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
-        Spacer(modifier = Modifier.height(4.dp))
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xE60B2239))
-            .border(1.dp, AccentCyan, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "CLOSED SCAN (READ-ONLY) • ${state.renderFps} FPS",
-              color = AccentCyan,
-              fontSize = 10.sp,
-              fontWeight = FontWeight.Bold,
-              fontFamily = FontFamily.Monospace
-            )
-            Text(
-              text = "${state.activeScanTitle ?: "Saved Scan"} • Camera & sensors off",
-              color = TextDim,
-              fontSize = 9.sp,
-              fontFamily = FontFamily.Monospace,
-              maxLines = 1
-            )
-          }
-          HudChip("NEW LIVE SCAN ▶", true, AccentGreen, onStartFreshLiveScan)
-        }
-      } else if (state.sessionMode == ScanSessionMode.RELOCALIZING_PARTICLES) {
-        Spacer(modifier = Modifier.height(4.dp))
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xE6291D06))
-            .border(1.dp, AccentAmber, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically
-        ) {
-          Column(modifier = Modifier.weight(1f)) {
-            Text(
-              text = "PARTICLE FILTER RELOCALIZING (${state.relocalizeProgressPct}%)",
-              color = AccentAmber,
-              fontSize = 10.sp,
-              fontWeight = FontWeight.Bold,
-              fontFamily = FontFamily.Monospace
-            )
-            Text(
-              text = "Walk 2-3 steps & aim at walls/corners until gold dots lock",
-              color = TextPrimary,
-              fontSize = 8.5.sp,
-              fontFamily = FontFamily.Monospace
-            )
-          }
-          HudChip("LOCK HERE", true, AccentAmber, onManualLockRelocalize)
-        }
+      if (isAnalysisMode) {
+        AnalysisStudioTopPanel(
+          state = state,
+          onReturnToDeck = onReturnToDeck,
+          onRecompile = onRecompileSplats,
+          onFocusHotspot = onFocusHotspot
+        )
       } else {
-        Spacer(modifier = Modifier.height(4.dp))
-        LiveSensorReadoutGrid(
-          sensors = state.sensors,
-          activeLayer = state.activeLayer,
-          selectedWifiBssid = state.selectedWifiBssid,
-          onTapLayer = { layer ->
-            onSetLayer(layer)
-            showWifiPicker = if (layer == SensorLayer.WIFI) !showWifiPicker else false
-          }
+        TopStatusCard(
+          state = state,
+          diagErrorCount = diagErrorCount,
+          onReturnToDeck = onReturnToDeck,
+          onOpenLogs = { showLogsDrawer = true }
         )
-      }
 
-      if (showWifiPicker && state.activeLayer == SensorLayer.WIFI && state.sensors.topWifiNetworks.isNotEmpty()) {
-        Spacer(modifier = Modifier.height(4.dp))
-        WifiBssidFilterBar(
-          networks = state.sensors.topWifiNetworks,
-          selectedBssid = state.selectedWifiBssid,
-          onSelect = {
-            onSelectWifiBssid(it)
-            showWifiPicker = false
+        if (state.sessionMode == ScanSessionMode.RELOCALIZING_PARTICLES) {
+          Spacer(modifier = Modifier.height(4.dp))
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(8.dp))
+              .background(Color(0xE6291D06))
+              .border(1.dp, AccentAmber, RoundedCornerShape(8.dp))
+              .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "PARTICLE FILTER RELOCALIZING (${state.relocalizeProgressPct}%)",
+                color = AccentAmber,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+              )
+              Text(
+                text = "Walk 2-3 steps & aim at walls/corners until gold dots lock",
+                color = TextPrimary,
+                fontSize = 8.5.sp,
+                fontFamily = FontFamily.Monospace
+              )
+            }
+            HudChip("LOCK HERE", true, AccentAmber, onManualLockRelocalize)
           }
-        )
+        } else {
+          Spacer(modifier = Modifier.height(4.dp))
+          LiveSensorReadoutGrid(
+            sensors = state.sensors,
+            activeLayer = state.activeLayer,
+            selectedWifiBssid = state.selectedWifiBssid,
+            onTapLayer = { layer ->
+              onSetLayer(layer)
+              showWifiPicker = if (layer == SensorLayer.WIFI) !showWifiPicker else false
+            }
+          )
+        }
+
+        if (showWifiPicker && state.activeLayer == SensorLayer.WIFI && state.sensors.topWifiNetworks.isNotEmpty()) {
+          Spacer(modifier = Modifier.height(4.dp))
+          WifiBssidFilterBar(
+            networks = state.sensors.topWifiNetworks,
+            selectedBssid = state.selectedWifiBssid,
+            onSelect = {
+              onSelectWifiBssid(it)
+              showWifiPicker = false
+            }
+          )
+        }
       }
 
       if (state.exportMessage != null) {
@@ -494,17 +468,12 @@ fun TricorderScreen(
             .border(1.dp, AccentCyan, RoundedCornerShape(8.dp))
             .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
-          Text(
-            text = state.exportMessage,
-            color = TextPrimary,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace
-          )
+          Text(state.exportMessage, color = TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
         }
       }
     }
 
-    // 4. Bottom Control Deck
+    // 4. Bottom Control Deck (Tailored cleanly for Analysis Studio vs Live Scanning!)
     Column(
       modifier = Modifier
         .align(Alignment.BottomCenter)
@@ -544,9 +513,9 @@ fun TricorderScreen(
         }
         HudChip(
           label = "SURF:${state.surfaceMode.label}",
-          active = state.surfaceMode == SurfaceRenderMode.SOLID_MESH,
+          active = true,
           accent = AccentGreen,
-          onClick = onToggleSurfaceMode
+          onClick = onCycleSurfaceMode
         )
         HudChip(
           label = state.sensorFieldMode.label,
@@ -569,7 +538,25 @@ fun TricorderScreen(
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        if (state.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
+        if (isAnalysisMode) {
+          // Dedicated Analysis Studio Bottom Bar: Clean exploration & export!
+          HudChip(
+            label = if (state.viewMode == ViewMode.BLUEPRINT_2D) "2D PLAN" else "3D ORBIT",
+            active = true,
+            accent = AccentAmber,
+            onClick = {
+              onSetViewMode(if (state.viewMode == ViewMode.BLUEPRINT_2D) ViewMode.DOLLHOUSE_3D else ViewMode.BLUEPRINT_2D)
+            }
+          )
+          HudChip("⟳ VIEW", false, AccentCyan, onResetView)
+          HudChip("✦ SPLAT", state.surfaceMode == com.daveshap.tricorder.model.SurfaceRenderMode.COMPILED_SPLATS, AccentGreen, onRecompileSplats)
+          HudChip("SLICE", state.sliceEnabled, AccentAmber, onToggleSlice)
+          HudChip("WALLS", state.showStructure, AccentCyan, onToggleStructure)
+          HudChip("SAVE", false, AccentGreen) { showSaveModal = true }
+          HudChip("PLY ↗", false, AccentCyan, onExportPly)
+          HudChip("NEW INT ▶", false, AccentGreen, onStartFreshLiveScan)
+        } else {
+          // Live Interior Scanning Bottom Bar
           HudChip(
             label = state.viewMode.label,
             active = true,
@@ -578,94 +565,45 @@ fun TricorderScreen(
               val next = when (state.viewMode) {
                 ViewMode.SPLIT_DUAL -> ViewMode.DOLLHOUSE_3D
                 ViewMode.DOLLHOUSE_3D -> ViewMode.AR_XRAY
-                ViewMode.AR_XRAY -> ViewMode.SPLIT_DUAL
+                else -> ViewMode.SPLIT_DUAL
               }
               onSetViewMode(next)
             }
           )
-        }
-
-        // Persistent Reset View Button!
-        HudChip(
-          label = "⟳ VIEW",
-          active = false,
-          accent = AccentCyan,
-          onClick = onResetView
-        )
-
-        if (state.sessionMode == ScanSessionMode.LIVE_SCANNING) {
+          HudChip("⟳ VIEW", false, AccentCyan, onResetView)
           HudChip(
             label = if (state.isRecording) "REC ●" else "PAUSED",
             active = state.isRecording,
             accent = if (state.isRecording) AccentGreen else AccentRed,
             onClick = onToggleRecord
           )
-        } else if (state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
-          HudChip(
-            label = "NEW SCAN ▶",
-            active = true,
-            accent = AccentGreen,
-            onClick = onStartFreshLiveScan
-          )
-        }
-
-        HudChip(
-          label = "SCANS",
-          active = false,
-          accent = AccentGreen,
-          onClick = { showScansDrawer = true }
-        )
-
-        HudChip(
-          label = "SLICE",
-          active = state.sliceEnabled,
-          accent = AccentAmber,
-          onClick = onToggleSlice
-        )
-
-        HudChip(
-          label = "WALLS",
-          active = state.showStructure,
-          accent = AccentCyan,
-          onClick = onToggleStructure
-        )
-
-        HudChip(
-          label = "PLY ↗",
-          active = false,
-          accent = AccentCyan,
-          onClick = onExportPly
-        )
-
-        if (state.sessionMode == ScanSessionMode.LIVE_SCANNING) {
-          HudChip(
-            label = "CLR",
-            active = false,
-            accent = AccentRed,
-            onClick = onClearMap
-          )
+          // One-tap Finish & Compile into Analysis Studio!
+          HudChip("✦ ANALYZE", true, AccentCyan, onEnterAnalysisStudio)
+          HudChip("SAVE", false, AccentGreen) { showSaveModal = true }
+          HudChip("SLICE", state.sliceEnabled, AccentAmber, onToggleSlice)
+          HudChip("WALLS", state.showStructure, AccentCyan, onToggleStructure)
+          HudChip("CLR", false, AccentRed, onClearMap)
         }
       }
     }
 
-    if (showScansDrawer) {
+    if (showSaveModal) {
       ScansManagerOverlay(
         savedScans = state.savedScans,
-        isReadOnlyMode = state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW,
         hasGpsFix = state.sensors.latitude.isFinite() && state.sensors.longitude.isFinite(),
         currentStructCount = state.structuralPointCount,
         currentSensorCount = state.sensorVoxelCount,
         onSave = onSaveScan,
-        onOpenReadOnly = { id ->
-          onOpenScanReadOnly(id)
-          showScansDrawer = false
+        onOpenAnalyze = { id ->
+          onAnalyzeSavedScan(id)
+          showSaveModal = false
         },
         onOpenAndContinue = { id ->
-          onOpenScanAndContinue(id)
-          showScansDrawer = false
+          onContinueSavedScan(id)
+          showSaveModal = false
         },
         onDelete = onDeleteScan,
-        onClose = { showScansDrawer = false }
+        onClose = { showSaveModal = false }
       )
     }
 
@@ -682,14 +620,106 @@ fun TricorderScreen(
 }
 
 @Composable
+private fun AnalysisStudioTopPanel(
+  state: TricorderUiState,
+  onReturnToDeck: () -> Unit,
+  onRecompile: () -> Unit,
+  onFocusHotspot: (Boolean) -> Unit
+) {
+  val report = state.compiledReport
+  val activeStats = report?.channelStats?.get(state.activeLayer)
+
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(10.dp))
+      .background(HudBg)
+      .border(1.dp, AccentCyan, RoundedCornerShape(10.dp))
+      .padding(horizontal = 10.dp, vertical = 7.dp),
+    verticalArrangement = Arrangement.spacedBy(5.dp)
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically
+    ) {
+      Column(modifier = Modifier.weight(1f)) {
+        Text(
+          text = "ANALYSIS STUDIO // ${state.activeScanTitle ?: "FINISHED SCAN"}",
+          color = AccentCyan,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          fontFamily = FontFamily.Monospace,
+          maxLines = 1
+        )
+        val sub = if (state.isCompilingScan) {
+          "Compiling 3D Gaussian Surface Splats & Ambient Occlusion..."
+        } else if (report != null) {
+          String.format(
+            Locale.US,
+            "%d Splats • Span %.1f×%.1f×%.1fm • %d FPS",
+            report.splatCount,
+            report.boundsSpanMeters[0],
+            report.boundsSpanMeters[1],
+            report.boundsSpanMeters[2],
+            state.renderFps
+          )
+        } else {
+          "${state.structuralPointCount} vox • ${state.sensorVoxelCount} field samples"
+        }
+        Text(sub, color = TextDim, fontSize = 9.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        HudChip("✦ COMPILE", false, AccentGreen, onRecompile)
+        HudChip("⌂ DECK", true, AccentAmber, onReturnToDeck)
+      }
+    }
+
+    // Channel Min / Mean / Max + Fly-To Hotspot Beacons!
+    if (activeStats != null) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(7.dp))
+          .background(Color(0xAA0C192C))
+          .padding(horizontal = 8.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+      ) {
+        Text(
+          text = String.format(
+            Locale.US,
+            "%s  MIN: %.1f   AVG: %.1f   MAX: %.1f %s",
+            state.activeLayer.shortLabel,
+            activeStats.minVal,
+            activeStats.meanVal,
+            activeStats.maxVal,
+            state.activeLayer.unit
+          ),
+          color = TextPrimary,
+          fontSize = 9.5.sp,
+          fontWeight = FontWeight.Bold,
+          fontFamily = FontFamily.Monospace,
+          modifier = Modifier.weight(1f)
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+          MiniPaneButton("🎯 PEAK", AccentCoral) { onFocusHotspot(true) }
+          MiniPaneButton("🎯 MIN", AccentCyan) { onFocusHotspot(false) }
+        }
+      }
+    }
+  }
+}
+
+@Composable
 private fun ScansManagerOverlay(
   savedScans: List<SavedScanSummary>,
-  isReadOnlyMode: Boolean,
   hasGpsFix: Boolean,
   currentStructCount: Int,
   currentSensorCount: Int,
   onSave: (String, Boolean) -> Unit,
-  onOpenReadOnly: (String) -> Unit,
+  onOpenAnalyze: (String) -> Unit,
   onOpenAndContinue: (String) -> Unit,
   onDelete: (String) -> Unit,
   onClose: () -> Unit
@@ -715,7 +745,7 @@ private fun ScansManagerOverlay(
         verticalAlignment = Alignment.CenterVertically
       ) {
         Text(
-          text = "3D SCAN LIBRARY",
+          text = "SAVE & MANAGE SCANS",
           color = AccentCyan,
           fontSize = 14.sp,
           fontWeight = FontWeight.Bold,
@@ -726,93 +756,83 @@ private fun ScansManagerOverlay(
 
       Spacer(modifier = Modifier.height(10.dp))
 
-      if (!isReadOnlyMode) {
-        Column(
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(10.dp))
+          .background(Color(0xFF0A1424))
+          .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
+          .padding(10.dp)
+      ) {
+        Text(
+          text = "SAVE CURRENT SCAN ($currentStructCount solid vox • $currentSensorCount field vox)",
+          color = AccentGreen,
+          fontSize = 11.sp,
+          fontWeight = FontWeight.Bold,
+          fontFamily = FontFamily.Monospace
+        )
+        Text(
+          text = "Default ID: $previewTimestamp • Wi-Fi SSIDs & MACs are stripped.",
+          color = TextDim,
+          fontSize = 9.5.sp,
+          fontFamily = FontFamily.Monospace
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+
+        OutlinedTextField(
+          value = customLabel,
+          onValueChange = { customLabel = it },
+          modifier = Modifier.fillMaxWidth(),
+          singleLine = true,
+          placeholder = {
+            Text("Optional label (e.g. Main Floor)", color = TextDim, fontSize = 11.sp)
+          },
+          colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = TextPrimary,
+            unfocusedTextColor = TextPrimary,
+            focusedBorderColor = AccentCyan,
+            unfocusedBorderColor = Color(0x5556728C)
+          )
+        )
+
+        Row(
           modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF0A1424))
-            .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
-            .padding(10.dp)
+            .clickable { includeGps = !includeGps }
+            .padding(vertical = 2.dp),
+          verticalAlignment = Alignment.CenterVertically
         ) {
-          Text(
-            text = "SAVE CURRENT SCAN ($currentStructCount solid vox • $currentSensorCount field vox)",
-            color = AccentGreen,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            fontFamily = FontFamily.Monospace
+          Checkbox(
+            checked = includeGps,
+            onCheckedChange = { includeGps = it },
+            colors = CheckboxDefaults.colors(checkedColor = AccentAmber)
           )
           Text(
-            text = "Default ID: $previewTimestamp • Wi-Fi SSIDs & MACs are stripped.",
-            color = TextDim,
-            fontSize = 9.5.sp,
-            fontFamily = FontFamily.Monospace
-          )
-          Spacer(modifier = Modifier.height(6.dp))
-
-          OutlinedTextField(
-            value = customLabel,
-            onValueChange = { customLabel = it },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            placeholder = {
-              Text("Optional label (e.g. Main Floor)", color = TextDim, fontSize = 11.sp)
+            text = if (hasGpsFix) {
+              "Optional: Include GPS coordinates & elevation (off by default)"
+            } else {
+              "Optional: Include GPS & elevation (no current GPS fix)"
             },
-            colors = OutlinedTextFieldDefaults.colors(
-              focusedTextColor = TextPrimary,
-              unfocusedTextColor = TextPrimary,
-              focusedBorderColor = AccentCyan,
-              unfocusedBorderColor = Color(0x5556728C)
-            )
+            color = TextPrimary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
           )
-
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .clickable { includeGps = !includeGps }
-              .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically
-          ) {
-            Checkbox(
-              checked = includeGps,
-              onCheckedChange = { includeGps = it },
-              colors = CheckboxDefaults.colors(checkedColor = AccentAmber)
-            )
-            Text(
-              text = if (hasGpsFix) {
-                "Optional: Include GPS coordinates & elevation (off by default)"
-              } else {
-                "Optional: Include GPS & elevation (no current GPS fix)"
-              },
-              color = TextPrimary,
-              fontSize = 10.sp,
-              fontFamily = FontFamily.Monospace
-            )
-          }
-
-          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            HudChip(
-              label = "SAVE SCAN NOW",
-              active = true,
-              accent = AccentGreen,
-              onClick = {
-                onSave(customLabel, includeGps)
-                customLabel = ""
-              }
-            )
-          }
         }
-        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+          HudChip(
+            label = "SAVE SCAN NOW",
+            active = true,
+            accent = AccentGreen,
+            onClick = {
+              onSave(customLabel, includeGps)
+              customLabel = ""
+            }
+          )
+        }
       }
 
-      Text(
-        text = "SAVED SCANS (${savedScans.size}) — DEFAULT OPEN IS READ-ONLY",
-        color = TextDim,
-        fontSize = 10.5.sp,
-        fontWeight = FontWeight.Bold,
-        fontFamily = FontFamily.Monospace
-      )
-      Spacer(modifier = Modifier.height(6.dp))
+      Spacer(modifier = Modifier.height(10.dp))
 
       LazyColumn(
         modifier = Modifier
@@ -823,60 +843,27 @@ private fun ScansManagerOverlay(
           .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
       ) {
-        if (savedScans.isEmpty()) {
-          item {
+        items(savedScans, key = { it.id }) { item ->
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clip(RoundedCornerShape(8.dp))
+              .background(Color(0xFF0D182A))
+              .padding(9.dp)
+          ) {
+            Text(item.displayTitle, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
             Text(
-              text = "No saved scans yet.",
+              text = "${item.structureCount} vox • ${item.sensorCount} sensors • ${item.fileSizeBytes / 1024} KB",
               color = TextDim,
-              fontSize = 11.sp,
+              fontSize = 9.sp,
               fontFamily = FontFamily.Monospace
             )
-          }
-        } else {
-          items(savedScans, key = { it.id }) { item ->
-            Column(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(Color(0xFF0D182A))
-                .padding(9.dp)
-            ) {
-              Text(
-                text = item.displayTitle,
-                color = TextPrimary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
-              )
-              val gpsNote = if (item.hasGpsMetadata) {
-                String.format(
-                  Locale.US,
-                  " • GPS(%.4f, %.4f, %.0fm)",
-                  item.latitude,
-                  item.longitude,
-                  if (item.elevationMeters.isFinite()) item.elevationMeters else 0.0
-                )
-              } else {
-                " • Private (No GPS)"
-              }
-              Text(
-                text = "${item.structureCount} vox • ${item.sensorCount} sensors • ${item.fileSizeBytes / 1024} KB$gpsNote",
-                color = TextDim,
-                fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace
-              )
-              Spacer(modifier = Modifier.height(6.dp))
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-              ) {
-                // Default primary button: Closed Read-Only Review!
-                HudChip("VIEW (READ-ONLY)", true, AccentCyan) { onOpenReadOnly(item.id) }
-                // Secondary option: Particle Filter Relocalize & Continue!
-                HudChip("CONTINUE (+MCL)", false, AccentAmber) { onOpenAndContinue(item.id) }
-                Spacer(modifier = Modifier.weight(1f))
-                HudChip("DEL", false, AccentRed) { onDelete(item.id) }
-              }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+              HudChip("✦ ANALYZE / SPLAT", true, AccentCyan) { onOpenAnalyze(item.id) }
+              HudChip("CONTINUE (+MCL)", false, AccentAmber) { onOpenAndContinue(item.id) }
+              Spacer(modifier = Modifier.weight(1f))
+              HudChip("DEL", false, AccentRed) { onDelete(item.id) }
             }
           }
         }
@@ -895,13 +882,7 @@ private fun MiniPaneButton(label: String, accent: Color, onClick: () -> Unit) {
       .clickable(onClick = onClick)
       .padding(horizontal = 6.dp, vertical = 2.dp)
   ) {
-    Text(
-      text = label,
-      color = accent,
-      fontSize = 8.5.sp,
-      fontWeight = FontWeight.Bold,
-      fontFamily = FontFamily.Monospace
-    )
+    Text(label, color = accent, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
   }
 }
 
@@ -909,7 +890,7 @@ private fun MiniPaneButton(label: String, accent: Color, onClick: () -> Unit) {
 private fun TopStatusCard(
   state: TricorderUiState,
   diagErrorCount: Int,
-  onOpenScans: () -> Unit,
+  onReturnToDeck: () -> Unit,
   onOpenLogs: () -> Unit
 ) {
   Row(
@@ -917,11 +898,7 @@ private fun TopStatusCard(
       .fillMaxWidth()
       .clip(RoundedCornerShape(9.dp))
       .background(HudBg)
-      .border(
-        1.dp,
-        if (state.fastSweepActive) AccentAmber else HudBorder,
-        RoundedCornerShape(9.dp)
-      )
+      .border(1.dp, if (state.fastSweepActive) AccentAmber else HudBorder, RoundedCornerShape(9.dp))
       .padding(horizontal = 8.dp, vertical = 5.dp),
     horizontalArrangement = Arrangement.SpaceBetween,
     verticalAlignment = Alignment.CenterVertically
@@ -933,15 +910,7 @@ private fun TopStatusCard(
             .width(7.dp)
             .height(7.dp)
             .clip(RoundedCornerShape(4.dp))
-            .background(
-              when {
-                state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW -> AccentCyan
-                state.sessionMode == ScanSessionMode.RELOCALIZING_PARTICLES -> AccentAmber
-                state.fastSweepActive -> AccentAmber
-                state.isTracking -> AccentGreen
-                else -> AccentAmber
-              }
-            )
+            .background(if (state.isTracking && !state.fastSweepActive) AccentGreen else AccentAmber)
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
@@ -971,19 +940,19 @@ private fun TopStatusCard(
     }
 
     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-      HudChip("SCANS (${state.savedScans.size})", false, AccentGreen, onOpenScans)
       HudChip(
         label = if (diagErrorCount > 0) "!$diagErrorCount" else "LOGS",
         active = diagErrorCount > 0,
         accent = if (diagErrorCount > 0) AccentRed else AccentCyan,
         onClick = onOpenLogs
       )
+      HudChip("⌂ DECK", true, AccentAmber, onReturnToDeck)
     }
   }
 }
 
 @Composable
-private fun DiagnosticsDrawerOverlay(
+fun DiagnosticsDrawerOverlay(
   logs: List<DiagEntry>,
   onCopy: () -> Unit,
   onShare: () -> Unit,
@@ -1004,13 +973,7 @@ private fun DiagnosticsDrawerOverlay(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
       ) {
-        Text(
-          text = "DIAGNOSTICS (${logs.size})",
-          color = AccentCyan,
-          fontSize = 13.sp,
-          fontWeight = FontWeight.Bold,
-          fontFamily = FontFamily.Monospace
-        )
+        Text("DIAGNOSTICS (${logs.size})", color = AccentCyan, fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
           HudChip("COPY", false, AccentCyan, onCopy)
           HudChip("SHARE", false, AccentAmber, onShare)
@@ -1018,9 +981,7 @@ private fun DiagnosticsDrawerOverlay(
           HudChip("CLOSE ✕", true, AccentGreen, onClose)
         }
       }
-
       Spacer(modifier = Modifier.height(8.dp))
-
       LazyColumn(
         modifier = Modifier
           .fillMaxSize()
@@ -1043,19 +1004,8 @@ private fun DiagnosticsDrawerOverlay(
               .background(Color(0xFF0D1829))
               .padding(6.dp)
           ) {
-            Text(
-              text = "[${entry.timestamp}] ${entry.level} // ${entry.tag}",
-              color = col,
-              fontSize = 10.sp,
-              fontWeight = FontWeight.Bold,
-              fontFamily = FontFamily.Monospace
-            )
-            Text(
-              text = entry.message,
-              color = TextPrimary,
-              fontSize = 10.sp,
-              fontFamily = FontFamily.Monospace
-            )
+            Text("[${entry.timestamp}] ${entry.level} // ${entry.tag}", color = col, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Text(entry.message, color = TextPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
           }
         }
       }
@@ -1074,9 +1024,7 @@ private fun LiveSensorReadoutGrid(
     sensors.wifiByBssid[selectedWifiBssid]?.let { "${it.toInt()} dBm" } ?: "-- dBm"
   } else if (sensors.wifiRssiDbm.isFinite()) {
     "${sensors.wifiRssiDbm.toInt()} dBm"
-  } else {
-    "-- dBm"
-  }
+  } else "-- dBm"
   val wifiSub = when {
     selectedWifiBssid != null -> "AP ${selectedWifiBssid.takeLast(8)}"
     sensors.wifiConnectedSsid.isNotBlank() -> "${sensors.wifiConnectedSsid} (${sensors.wifiApCount})"
@@ -1086,68 +1034,32 @@ private fun LiveSensorReadoutGrid(
   val bleVal = if (sensors.bleStrongestDbm.isFinite()) "${sensors.bleStrongestDbm.toInt()} dBm" else "-- dBm"
   val bleSub = "${sensors.bleActiveDevices} dev • ${sensors.blePacketsPerSec}/s"
 
-  val emfVal = if (sensors.emfMagnitudeUt.isFinite()) {
-    String.format(Locale.US, "%.1f μT", sensors.emfMagnitudeUt)
-  } else {
-    "-- μT"
-  }
-  val emfSub = String.format(
-    Locale.US,
-    "(%+.0f,%+.0f,%+.0f)",
-    sensors.emfSensorBx,
-    sensors.emfSensorBy,
-    sensors.emfSensorBz
-  )
+  val emfVal = if (sensors.emfMagnitudeUt.isFinite()) String.format(Locale.US, "%.1f μT", sensors.emfMagnitudeUt) else "-- μT"
+  val emfSub = String.format(Locale.US, "(%+.0f,%+.0f,%+.0f)", sensors.emfSensorBx, sensors.emfSensorBy, sensors.emfSensorBz)
 
   val luxVal = if (sensors.lux.isFinite()) String.format(Locale.US, "%.0f lx", sensors.lux) else "-- lx"
-  val luxSub = "Photometer"
-
-  val baroVal = if (sensors.pressureHpa.isFinite()) {
-    String.format(Locale.US, "%.2f", sensors.pressureHpa)
-  } else {
-    "-- hPa"
-  }
+  val baroVal = if (sensors.pressureHpa.isFinite()) String.format(Locale.US, "%.2f", sensors.pressureHpa) else "-- hPa"
   val baroDelta = if (sensors.pressureHpa.isFinite() && sensors.baselinePressureHpa.isFinite()) {
     String.format(Locale.US, "Δ%+.2f hPa", sensors.pressureHpa - sensors.baselinePressureHpa)
-  } else {
-    "hPa"
-  }
+  } else "hPa"
 
   val gnssVal = when {
     sensors.gnssTop4Cn0DbHz.isFinite() -> String.format(Locale.US, "%.1f dBHz", sensors.gnssTop4Cn0DbHz)
     sensors.cellularDbm.isFinite() -> "${sensors.cellularDbm.toInt()} dBm"
     else -> "-- dBHz"
   }
-  val gnssSub = if (sensors.gnssSatellitesVisible > 0) {
-    "${sensors.gnssSatellitesUsed}/${sensors.gnssSatellitesVisible} sats"
-  } else if (sensors.cellularDbm.isFinite()) {
-    "5G/LTE"
-  } else {
-    "GNSS"
-  }
+  val gnssSub = if (sensors.gnssSatellitesVisible > 0) "${sensors.gnssSatellitesUsed}/${sensors.gnssSatellitesVisible} sats" else "5G/GNSS"
 
   Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-      TelemetryCell(Modifier.weight(1f), "WI-FI", wifiVal, wifiSub, activeLayer == SensorLayer.WIFI) {
-        onTapLayer(SensorLayer.WIFI)
-      }
-      TelemetryCell(Modifier.weight(1f), "BLE", bleVal, bleSub, activeLayer == SensorLayer.BLE) {
-        onTapLayer(SensorLayer.BLE)
-      }
-      TelemetryCell(Modifier.weight(1f), "EMF 3D", emfVal, emfSub, activeLayer == SensorLayer.EMF) {
-        onTapLayer(SensorLayer.EMF)
-      }
+      TelemetryCell(Modifier.weight(1f), "WI-FI", wifiVal, wifiSub, activeLayer == SensorLayer.WIFI) { onTapLayer(SensorLayer.WIFI) }
+      TelemetryCell(Modifier.weight(1f), "BLE", bleVal, bleSub, activeLayer == SensorLayer.BLE) { onTapLayer(SensorLayer.BLE) }
+      TelemetryCell(Modifier.weight(1f), "EMF 3D", emfVal, emfSub, activeLayer == SensorLayer.EMF) { onTapLayer(SensorLayer.EMF) }
     }
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-      TelemetryCell(Modifier.weight(1f), "LUX", luxVal, luxSub, activeLayer == SensorLayer.LUX) {
-        onTapLayer(SensorLayer.LUX)
-      }
-      TelemetryCell(Modifier.weight(1f), "BARO", baroVal, baroDelta, activeLayer == SensorLayer.PRESSURE) {
-        onTapLayer(SensorLayer.PRESSURE)
-      }
-      TelemetryCell(Modifier.weight(1f), "GNSS/RF", gnssVal, gnssSub, activeLayer == SensorLayer.GNSS) {
-        onTapLayer(SensorLayer.GNSS)
-      }
+      TelemetryCell(Modifier.weight(1f), "LUX", luxVal, "Photometer", activeLayer == SensorLayer.LUX) { onTapLayer(SensorLayer.LUX) }
+      TelemetryCell(Modifier.weight(1f), "BARO", baroVal, baroDelta, activeLayer == SensorLayer.PRESSURE) { onTapLayer(SensorLayer.PRESSURE) }
+      TelemetryCell(Modifier.weight(1f), "GNSS/RF", gnssVal, gnssSub, activeLayer == SensorLayer.GNSS) { onTapLayer(SensorLayer.GNSS) }
     }
   }
 }
@@ -1165,42 +1077,15 @@ private fun TelemetryCell(
     modifier = modifier
       .clip(RoundedCornerShape(7.dp))
       .background(if (selected) Color(0xE00E2538) else HudBg)
-      .border(
-        width = if (selected) 1.5.dp else 1.dp,
-        color = if (selected) AccentCyan else Color(0x3329D9FF),
-        shape = RoundedCornerShape(7.dp)
-      )
+      .border(if (selected) 1.5.dp else 1.dp, if (selected) AccentCyan else Color(0x3329D9FF), RoundedCornerShape(7.dp))
       .clickable(onClick = onClick)
       .padding(horizontal = 6.dp, vertical = 3.dp)
   ) {
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      verticalAlignment = Alignment.CenterVertically
-    ) {
-      Text(
-        text = title,
-        color = if (selected) AccentCyan else TextDim,
-        fontSize = 8.5.sp,
-        fontWeight = FontWeight.Bold,
-        fontFamily = FontFamily.Monospace
-      )
-      Text(
-        text = subtitle,
-        color = TextDim,
-        fontSize = 7.5.sp,
-        fontFamily = FontFamily.Monospace,
-        maxLines = 1
-      )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+      Text(title, color = if (selected) AccentCyan else TextDim, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+      Text(subtitle, color = TextDim, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
     }
-    Text(
-      text = value,
-      color = TextPrimary,
-      fontSize = 11.sp,
-      fontWeight = FontWeight.Bold,
-      fontFamily = FontFamily.Monospace,
-      maxLines = 1
-    )
+    Text(value, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, maxLines = 1)
   }
 }
 
@@ -1222,9 +1107,7 @@ private fun WifiBssidFilterBar(
   ) {
     HudChip("ALL APs", selectedBssid == null, AccentCyan) { onSelect(null) }
     networks.forEach { net ->
-      HudChip("${net.displayLabel} ${net.rssiDbm}", selectedBssid == net.bssid, AccentCyan) {
-        onSelect(net.bssid)
-      }
+      HudChip("${net.displayLabel} ${net.rssiDbm}", selectedBssid == net.bssid, AccentCyan) { onSelect(net.bssid) }
     }
   }
 }
@@ -1252,28 +1135,13 @@ private fun TurboColorScaleLegend(
       .clickable(onClick = onToggleFieldMode)
       .padding(horizontal = 9.dp, vertical = 4.dp)
   ) {
-    Row(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
       Text(layer.legendMin, color = TextDim, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
-      Text(
-        "${layer.fullTitle} [${fieldMode.label}]",
-        color = TextPrimary,
-        fontSize = 9.sp,
-        fontWeight = FontWeight.SemiBold,
-        fontFamily = FontFamily.Monospace
-      )
+      Text("${layer.fullTitle} [${fieldMode.label}]", color = TextPrimary, fontSize = 9.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
       Text(layer.legendMax, color = TextDim, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
     }
     Spacer(modifier = Modifier.height(2.dp))
-    Box(
-      modifier = Modifier
-        .fillMaxWidth()
-        .height(5.dp)
-        .clip(RoundedCornerShape(3.dp))
-        .background(Brush.horizontalGradient(stops))
-    )
+    Box(modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)).background(Brush.horizontalGradient(stops)))
   }
 }
 
@@ -1288,13 +1156,7 @@ private fun SliceControlBar(sliceMeters: Float, onChange: (Float) -> Unit) {
       .padding(horizontal = 10.dp, vertical = 1.dp),
     verticalAlignment = Alignment.CenterVertically
   ) {
-    Text(
-      text = String.format(Locale.US, "CEIL %+.2fm", sliceMeters),
-      color = AccentAmber,
-      fontSize = 9.5.sp,
-      fontWeight = FontWeight.Bold,
-      fontFamily = FontFamily.Monospace
-    )
+    Text(String.format(Locale.US, "CEIL %+.2fm", sliceMeters), color = AccentAmber, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
     Spacer(modifier = Modifier.width(8.dp))
     Slider(
       value = sliceMeters,
@@ -1317,21 +1179,11 @@ private fun HudChip(
     modifier = Modifier
       .clip(RoundedCornerShape(6.dp))
       .background(if (active) accent.copy(alpha = 0.24f) else Color(0x88101A28))
-      .border(
-        width = 1.dp,
-        color = if (active) accent else Color(0x4456728C),
-        shape = RoundedCornerShape(6.dp)
-      )
+      .border(1.dp, if (active) accent else Color(0x4456728C), RoundedCornerShape(6.dp))
       .clickable(onClick = onClick)
       .padding(horizontal = 8.dp, vertical = 5.dp),
     contentAlignment = Alignment.Center
   ) {
-    Text(
-      text = label,
-      color = if (active) accent else TextPrimary,
-      fontSize = 10.sp,
-      fontWeight = FontWeight.Bold,
-      fontFamily = FontFamily.Monospace
-    )
+    Text(label, color = if (active) accent else TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
   }
 }
