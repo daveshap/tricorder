@@ -1,0 +1,182 @@
+package com.daveshap.tricorder
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.opengl.GLSurfaceView
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
+import com.daveshap.tricorder.ar.TricorderGlRenderer
+import com.daveshap.tricorder.ui.TricorderScreen
+import com.daveshap.tricorder.ui.TricorderViewModel
+import com.daveshap.tricorder.ui.theme.TricorderTheme
+import com.google.ar.core.ArCoreApk
+import com.google.ar.core.Config
+import com.google.ar.core.Session
+
+class MainActivity : ComponentActivity() {
+
+  private val viewModel: TricorderViewModel by viewModels()
+  private lateinit var renderer: TricorderGlRenderer
+  private var glSurfaceView: GLSurfaceView? = null
+  private var arSession: Session? = null
+  private var installRequested = false
+
+  private val permissionLauncher = registerForActivityResult(
+    ActivityResultContracts.RequestMultiplePermissions()
+  ) {
+    viewModel.onPermissionsUpdated()
+    ensureArSessionResumed()
+  }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
+    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+    renderer = TricorderGlRenderer(
+      worldStore = viewModel.worldStore,
+      orbitCamera = viewModel.orbitCamera,
+      latestSensorsProvider = { viewModel.sensorCollector.latestSnapshot },
+      onFrameTelemetry = { tracking, status, px, py, pz ->
+        viewModel.updateArTelemetry(tracking, status, px, py, pz)
+      }
+    )
+
+    requestAllTricorderPermissionsIfNeeded()
+
+    setContent {
+      TricorderTheme(darkTheme = true, dynamicColor = false) {
+        val state by viewModel.uiState.collectAsState()
+        TricorderScreen(
+          state = state,
+          renderer = renderer,
+          onGlSurfaceCreated = { surface ->
+            glSurfaceView = surface
+            val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+              display?.rotation ?: 0
+            } else {
+              @Suppress("DEPRECATION")
+              windowManager.defaultDisplay.rotation
+            }
+            renderer.notifyViewportChanged(rot, surface.width, surface.height)
+          },
+          onSetViewMode = viewModel::setViewMode,
+          onSetLayer = viewModel::setActiveLayer,
+          onSelectWifiBssid = viewModel::setSelectedWifiBssid,
+          onToggleRecord = viewModel::toggleRecording,
+          onToggleStructure = viewModel::toggleStructure,
+          onToggleSensors = viewModel::toggleSensors,
+          onToggleSlice = viewModel::toggleSlice,
+          onSetSliceCeiling = viewModel::setSliceCeiling,
+          onRecenterDollhouse = viewModel::recenterDollhouse,
+          onClearMap = viewModel::clearMap,
+          onExportPly = { viewModel.exportAndSharePly(this) },
+          onDismissMessage = viewModel::clearExportMessage
+        )
+      }
+    }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    viewModel.onResumeSensors()
+    ensureArSessionResumed()
+    glSurfaceView?.onResume()
+  }
+
+  override fun onPause() {
+    glSurfaceView?.onPause()
+    arSession?.pause()
+    viewModel.onPauseSensors()
+    super.onPause()
+  }
+
+  override fun onDestroy() {
+    renderer.session = null
+    arSession?.close()
+    arSession = null
+    super.onDestroy()
+  }
+
+  private fun requestAllTricorderPermissionsIfNeeded() {
+    val required = buildList {
+      add(Manifest.permission.CAMERA)
+      add(Manifest.permission.ACCESS_FINE_LOCATION)
+      add(Manifest.permission.ACCESS_COARSE_LOCATION)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        add(Manifest.permission.BLUETOOTH_SCAN)
+        add(Manifest.permission.BLUETOOTH_CONNECT)
+      }
+    }
+    val missing = required.filter {
+      ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+    }
+    if (missing.isNotEmpty()) {
+      permissionLauncher.launch(missing.toTypedArray())
+    }
+  }
+
+  private fun ensureArSessionResumed() {
+    if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
+      PackageManager.PERMISSION_GRANTED
+    ) {
+      viewModel.updateArTelemetry(false, "Grant Camera permission for 3D SLAM", 0f, 0f, 0f)
+      return
+    }
+
+    try {
+      if (arSession == null) {
+        val status = ArCoreApk.getInstance().requestInstall(this, !installRequested)
+        if (status == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
+          installRequested = true
+          return
+        }
+
+        val session = Session(this)
+        val config = Config(session).apply {
+          focusMode = Config.FocusMode.AUTO
+          updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+          planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+          lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
+
+          if (session.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)) {
+            depthMode = Config.DepthMode.RAW_DEPTH_ONLY
+            renderer.useRawDepth = true
+            viewModel.updateDepthModeLabel("16-bit Raw Depth")
+          } else if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+            depthMode = Config.DepthMode.AUTOMATIC
+            renderer.useRawDepth = true
+            viewModel.updateDepthModeLabel("Auto Depth")
+          } else {
+            depthMode = Config.DepthMode.DISABLED
+            renderer.useRawDepth = false
+            viewModel.updateDepthModeLabel("SLAM Sparse Cloud")
+          }
+        }
+        session.configure(config)
+        arSession = session
+        renderer.session = session
+      }
+
+      val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        display?.rotation ?: 0
+      } else {
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.rotation
+      }
+      renderer.displayRotation = rot
+      arSession?.resume()
+    } catch (e: Throwable) {
+      viewModel.updateArTelemetry(false, "ARCore error: ${e.javaClass.simpleName}", 0f, 0f, 0f)
+    }
+  }
+}
