@@ -28,6 +28,12 @@ enum class SensorFieldMode(val label: String) {
   RAW_READINGS("RAW PTS")
 }
 
+enum class ScanSessionMode {
+  LIVE_SCANNING,
+  READ_ONLY_REVIEW,
+  RELOCALIZING_PARTICLES
+}
+
 enum class SensorLayer(
   val shortLabel: String,
   val fullTitle: String,
@@ -129,6 +135,7 @@ data class LiveSensorSnapshot(
 )
 
 data class TricorderUiState(
+  val sessionMode: ScanSessionMode = ScanSessionMode.LIVE_SCANNING,
   val viewMode: ViewMode = ViewMode.SPLIT_DUAL,
   val cvStyle: CvVisualStyle = CvVisualStyle.COLOR_HUD,
   val cameraDriveMode: CameraDriveMode = CameraDriveMode.CHASE_LAKITU,
@@ -136,7 +143,8 @@ data class TricorderUiState(
   val sensorFieldMode: SensorFieldMode = SensorFieldMode.IMPUTED_HEATMAP,
   val activeLayer: SensorLayer = SensorLayer.WIFI,
   val isRecording: Boolean = true,
-  val viewingSavedScanTitle: String? = null,
+  val activeScanTitle: String? = null,
+  val relocalizeProgressPct: Int = 0,
   val showStructure: Boolean = true,
   val showSensors: Boolean = true,
   val sliceCeilingMeters: Float = 3.0f,
@@ -148,6 +156,8 @@ data class TricorderUiState(
   val depthModeLabel: String = "Checking Depth...",
   val cvFeatureCount: Int = 0,
   val renderFps: Int = 0,
+  val frameTimeMs: Float = 0f,
+  val lodScalePct: Int = 100,
   val poseX: Float = 0f,
   val poseY: Float = 0f,
   val poseZ: Float = 0f,

@@ -187,7 +187,7 @@ class DepthPointExtractor {
       val hasSameSizeConf = rawConfidenceImage != null &&
         rawConfidenceImage.width == dw &&
         rawConfidenceImage.height == dh
-      val confPlane = if (hasSameSizeConf) rawConfidenceImage?.planes?.get(0) else null
+      val confPlane = if (hasSameSizeConf) rawConfidenceImage!!.planes[0] else null
 
       val camX = pose.tx()
       val camY = pose.ty()

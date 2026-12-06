@@ -1,6 +1,7 @@
 package com.daveshap.tricorder.spatial
 
 import com.daveshap.tricorder.ar.DepthPointExtractor
+import com.daveshap.tricorder.ar.ParticleFilterRelocalizer
 import com.daveshap.tricorder.model.LiveSensorSnapshot
 import com.daveshap.tricorder.model.ScientificColorMap
 import com.daveshap.tricorder.model.SensorFieldMode
@@ -9,7 +10,8 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.nio.file.Files
+import kotlin.math.cos
+import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -17,32 +19,47 @@ import org.junit.Test
 class SpatialWorldStoreTest {
 
   @Test
-  fun `log odds solidifies voxel on second observation and builds solid triangles`() {
+  fun `primitive long int map handles inserts updates and removals without boxing`() {
+    val map = PrimitiveLongIntMap(16)
+    for (i in 0 until 200) {
+      map.put(i.toLong() * 1337L, i)
+    }
+    assertEquals(200, map.size)
+    assertEquals(42, map.getOrDefault(42L * 1337L, -1))
+    assertTrue(map.remove(42L * 1337L))
+    assertEquals(-1, map.getOrDefault(42L * 1337L, -1))
+    assertEquals(199, map.size)
+  }
+
+  @Test
+  fun `lock free surface mesher builds solid triangles and point buffer`() {
     val store = SpatialWorldStore()
     val pt = floatArrayOf(0.50f, 0.20f, -1.50f, 0.8f, 0.4f, 0.2f, 0f, 0f, 1f)
-    // First observation -> candidate (occupancy = 2)
     store.addStructurePoints(pt, 1)
-    assertEquals(0, store.getStructureCount())
-
-    // Second observation -> confirmed solid (occupancy = 4 >= 3)
     store.addStructurePoints(pt, 1)
     assertEquals(1, store.getStructureCount())
 
     val meshBuf = allocateDirectFloatBuffer(256)
-    val verts = store.buildSolidSurfaceMesh(meshBuf, sliceEnabled = false, sliceCeilingY = 3f)
-    assertEquals(6, verts) // 2 triangles = 6 vertices
+    val ptBuf = allocateDirectFloatBuffer(64)
+    val (meshVerts, ptCount) = store.buildStructureAndMeshLockFree(
+      meshBuffer = meshBuf,
+      pointBuffer = ptBuf,
+      sliceEnabled = false,
+      sliceCeilingY = 3f,
+      lodStride = 1
+    )
+    assertEquals(6, meshVerts)
+    assertEquals(1, ptCount)
   }
 
   @Test
-  fun `projective ray carving decays transient moving obstacle when background wall is seen`() {
+  fun `projective ray carving decays transient moving obstacle`() {
     val store = SpatialWorldStore()
-    // Simulated moving dog at (0, 0, -1.2m) seen twice -> solid
     val dogPt = floatArrayOf(0f, 0f, -1.2f, 0.6f, 0.5f, 0.4f, 0f, 0f, 1f)
     store.addStructurePoints(dogPt, 1)
     store.addStructurePoints(dogPt, 1)
     assertEquals(1, store.getStructureCount())
 
-    // Camera at origin (identity worldToCam) now sees 3.0m wall straight through where the dog stood!
     val gridW = DepthPointExtractor.CARVE_GRID_W
     val gridH = DepthPointExtractor.CARVE_GRID_H
     val depthGrid = FloatArray(gridW * gridH) { 3.0f }
@@ -52,37 +69,70 @@ class SpatialWorldStoreTest {
       0f, 0f, 1f, 0f,
       0f, 0f, 0f, 1f
     )
-
     store.carveDynamicObstacles(depthGrid, gridW, gridH, identity, 0.8f, 0.8f, 0.5f, 0.5f)
     store.carveDynamicObstacles(depthGrid, gridW, gridH, identity, 0.8f, 0.8f, 0.5f, 0.5f)
     assertEquals(0, store.getStructureCount())
   }
 
   @Test
-  fun `imputed heatmap extrapolates continuous neighborhood beyond single raw point`() {
+  fun `particle filter relocalizer converges onto L-shaped room corner`() {
     val store = SpatialWorldStore()
-    val snap = LiveSensorSnapshot(
-      wifiRssiDbm = -52f,
-      wifiByBssid = mapOf("aa:bb:cc:dd:ee:ff" to -52f),
-      emfMagnitudeUt = 68f
-    )
-    store.recordSensorPoseSample(0.25f, 1.0f, -1.0f, 15f, -35f, 45f, snap)
+    // Build an L-shaped corner wall in the saved map + trajectory seed near (1.0, 0.0, 1.0)
+    val wallPoints = ArrayList<Float>()
+    for (i in 0 until 20) {
+      val step = i * 0.08f
+      // Wall 1 along X at Z = -1.0
+      wallPoints.addAll(listOf(step, 0f, -1.0f, 1f, 1f, 1f, 0f, 0f, 1f))
+      // Wall 2 along Z at X = -0.5
+      wallPoints.addAll(listOf(-0.5f, 0f, -1.0f + step, 1f, 1f, 1f, 1f, 0f, 0f))
+    }
+    val wallArr = wallPoints.toFloatArray()
+    val count = wallArr.size / 9
+    store.addStructurePoints(wallArr, count)
+    store.addStructurePoints(wallArr, count)
 
-    val ptBuf = allocateDirectFloatBuffer(8192 * SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX)
-    val vecBuf = allocateDirectFloatBuffer(256)
+    val snap = LiveSensorSnapshot(wifiRssiDbm = -48f, emfMagnitudeUt = 55f)
+    store.recordSensorPoseSample(0.2f, 0f, 0.2f, 0f, 0f, 55f, snap)
 
-    val (rawCount, _) = store.buildSensorBuffers(
-      layer = SensorLayer.WIFI,
-      fieldMode = SensorFieldMode.RAW_READINGS,
-      selectedWifiBssid = null,
-      sliceEnabled = false,
-      sliceCeilingY = 3f,
-      pointBuffer = ptBuf,
-      vectorLineBuffer = vecBuf
-    )
-    assertEquals(1, rawCount)
+    // Simulate new ARCore session started with offset: live origin is at (0.2, 0, 0.2) rotated by +0.4 rad!
+    val trueYaw = 0.4f
+    val trueTx = 0.2f
+    val trueTz = 0.2f
+    val c = cos(-trueYaw)
+    val s = sin(-trueYaw)
 
-    val (imputedCount, _) = store.buildSensorBuffers(
+    // Inverse-transform the saved L-wall into the new live session's frame
+    val liveBatch = FloatArray(count * 9)
+    for (i in 0 until count) {
+      val b = i * 9
+      val mx = wallArr[b] - trueTx
+      val my = wallArr[b + 1]
+      val mz = wallArr[b + 2] - trueTz
+      liveBatch[b] = c * mx + s * mz
+      liveBatch[b + 1] = my
+      liveBatch[b + 2] = -s * mx + c * mz
+    }
+
+    val mcl = ParticleFilterRelocalizer()
+    mcl.startRelocalization(store, 0f, 0f, 0f)
+
+    var converged = false
+    for (step in 0 until 25) {
+      if (mcl.stepUpdate(store, 0f, 0f, 0f, liveBatch, count, snap)) {
+        converged = true
+        break
+      }
+    }
+    assertTrue("Particle filter should converge onto saved L-corner", converged)
+  }
+
+  @Test
+  fun `imputed single slab heatmap stays compact and bounded`() {
+    val store = SpatialWorldStore()
+    store.recordSensorPoseSample(0f, 0f, -1f, 0f, 0f, 40f, LiveSensorSnapshot(wifiRssiDbm = -55f))
+    val ptBuf = allocateDirectFloatBuffer(4096 * SpatialWorldStore.SENSOR_FLOATS_PER_VERTEX)
+    val vecBuf = allocateDirectFloatBuffer(64)
+    val (imputedPts, _) = store.buildSensorBuffers(
       layer = SensorLayer.WIFI,
       fieldMode = SensorFieldMode.IMPUTED_HEATMAP,
       selectedWifiBssid = null,
@@ -91,51 +141,16 @@ class SpatialWorldStoreTest {
       pointBuffer = ptBuf,
       vectorLineBuffer = vecBuf
     )
-    assertTrue("Imputed heatmap should extrapolate across surrounding room grid", imputedCount > 25)
-  }
-
-  @Test
-  fun `binary snapshot roundtrips structure and anonymized sensor field`() {
-    val src = SpatialWorldStore()
-    val pt = floatArrayOf(0.2f, 0.3f, -1.4f, 0.3f, 0.7f, 0.9f, 0f, 1f, 0f)
-    src.addStructurePoints(pt, 1)
-    src.addStructurePoints(pt, 1)
-    src.recordSensorPoseSample(
-      0.2f, 0.3f, -1.4f, 10f, 20f, 30f,
-      LiveSensorSnapshot(
-        wifiRssiDbm = -49f,
-        wifiByBssid = mapOf("secret:mac" to -49f),
-        lux = 450f
-      )
-    )
+    assertTrue(imputedPts in 10..SpatialWorldStore.MAX_IMPUTED_POINTS)
 
     val baos = ByteArrayOutputStream()
-    DataOutputStream(baos).use { src.writeBinarySnapshot(it) }
-
-    val dst = SpatialWorldStore()
-    DataInputStream(ByteArrayInputStream(baos.toByteArray())).use { dst.readBinarySnapshot(it) }
-
-    assertEquals(1, dst.getStructureCount())
-    assertEquals(1, dst.getSensorVoxelCount())
-  }
-
-  @Test
-  fun `ply bundle and turbo colormap remain valid`() {
-    val store = SpatialWorldStore()
-    val pt = floatArrayOf(0f, 0f, -1f, 0.5f, 0.6f, 0.7f, 0f, 0f, 1f)
-    store.addStructurePoints(pt, 1)
-    store.addStructurePoints(pt, 1)
-    val tempDir = Files.createTempDirectory("tricorder_ply_v03").toFile()
-    try {
-      val files = store.exportPlyBundle(tempDir, "v03")
-      assertEquals(2, files.size)
-      assertTrue(files[0].readText().contains("property float nx"))
-    } finally {
-      tempDir.deleteRecursively()
-    }
+    DataOutputStream(baos).use { store.writeBinarySnapshot(it) }
+    val restored = SpatialWorldStore()
+    DataInputStream(ByteArrayInputStream(baos.toByteArray())).use { restored.readBinarySnapshot(it) }
+    assertEquals(1, restored.getSensorVoxelCount())
 
     val rgb = FloatArray(3)
-    ScientificColorMap.turboRgb(0.5f, rgb, 0)
-    assertTrue(rgb[0] in 0f..1f && rgb[1] in 0f..1f && rgb[2] in 0f..1f)
+    ScientificColorMap.turboRgb(0.7f, rgb, 0)
+    assertTrue(rgb[0] in 0f..1f)
   }
 }

@@ -56,6 +56,7 @@ import com.daveshap.tricorder.model.CameraDriveMode
 import com.daveshap.tricorder.model.CvVisualStyle
 import com.daveshap.tricorder.model.LiveSensorSnapshot
 import com.daveshap.tricorder.model.SavedScanSummary
+import com.daveshap.tricorder.model.ScanSessionMode
 import com.daveshap.tricorder.model.ScientificColorMap
 import com.daveshap.tricorder.model.SensorFieldMode
 import com.daveshap.tricorder.model.SensorLayer
@@ -93,13 +94,15 @@ fun TricorderScreen(
   onSetLayer: (SensorLayer) -> Unit,
   onSelectWifiBssid: (String?) -> Unit,
   onToggleRecord: () -> Unit,
-  onResumeLiveScan: () -> Unit,
+  onStartFreshLiveScan: () -> Unit,
+  onManualLockRelocalize: () -> Unit,
   onToggleStructure: () -> Unit,
   onToggleSlice: () -> Unit,
   onSetSliceCeiling: (Float) -> Unit,
   onClearMap: () -> Unit,
   onSaveScan: (label: String, includeGps: Boolean) -> Unit,
-  onLoadScan: (scanId: String) -> Unit,
+  onOpenScanReadOnly: (scanId: String) -> Unit,
+  onOpenScanAndContinue: (scanId: String) -> Unit,
   onDeleteScan: (scanId: String) -> Unit,
   onExportPly: () -> Unit,
   onCopyLogs: () -> Unit,
@@ -112,6 +115,7 @@ fun TricorderScreen(
   var showScansDrawer by remember { mutableStateOf(false) }
 
   LaunchedEffect(
+    state.sessionMode,
     state.viewMode,
     state.cvStyle,
     state.surfaceMode,
@@ -119,12 +123,12 @@ fun TricorderScreen(
     state.activeLayer,
     state.selectedWifiBssid,
     state.isRecording,
-    state.viewingSavedScanTitle,
     state.showStructure,
     state.showSensors,
     state.sliceEnabled,
     state.sliceCeilingMeters
   ) {
+    renderer.sessionMode = state.sessionMode
     renderer.viewMode = state.viewMode
     renderer.cvStyle = state.cvStyle
     renderer.surfaceMode = state.surfaceMode
@@ -132,7 +136,6 @@ fun TricorderScreen(
     renderer.activeLayer = state.activeLayer
     renderer.selectedWifiBssid = state.selectedWifiBssid
     renderer.isRecording = state.isRecording
-    renderer.isViewingSavedScan = state.viewingSavedScanTitle != null
     renderer.showStructure = state.showStructure
     renderer.showSensors = state.showSensors
     renderer.sliceEnabled = state.sliceEnabled
@@ -150,7 +153,7 @@ fun TricorderScreen(
     val fullW = maxWidth
     val fullH = maxHeight
 
-    // 1. Single 60 FPS OpenGL ES 3.0 Surface with Pointer-ID-Safe Multi-Touch Navigation
+    // 1. OpenGL ES 3.0 Surface (GPU VBOs + 30 FPS Pacer + Pointer-Safe Multi-Touch)
     AndroidView(
       modifier = Modifier.fillMaxSize(),
       factory = { context ->
@@ -190,15 +193,19 @@ fun TricorderScreen(
           )
 
           setOnTouchListener { view, event ->
-            val mode = renderer.viewMode
-            if (mode == ViewMode.AR_XRAY) return@setOnTouchListener false
+            val effectiveMode = if (renderer.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
+              ViewMode.DOLLHOUSE_3D
+            } else {
+              renderer.viewMode
+            }
+            if (effectiveMode == ViewMode.AR_XRAY) return@setOnTouchListener false
 
             when (event.actionMasked) {
               MotionEvent.ACTION_DOWN -> {
                 val yFracFromTop = event.y / view.height.coerceAtLeast(1).toFloat()
                 val mapTopFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC
                 val mapBotFromTop = 1f - TricorderGlRenderer.SPLIT_MAP_BOTTOM_FRAC
-                gestureInMapZone = (mode == ViewMode.DOLLHOUSE_3D) ||
+                gestureInMapZone = (effectiveMode == ViewMode.DOLLHOUSE_3D) ||
                   (yFracFromTop in mapTopFromTop..mapBotFromTop)
                 if (gestureInMapZone) {
                   activePointerId = event.getPointerId(0)
@@ -210,7 +217,6 @@ fun TricorderScreen(
               }
 
               MotionEvent.ACTION_POINTER_DOWN -> {
-                // Re-anchor pointer baseline when a second finger touches down so no jump occurs!
                 if (gestureInMapZone && event.pointerCount > 0) {
                   activePointerId = event.getPointerId(0)
                   prevX = event.getX(0)
@@ -220,7 +226,6 @@ fun TricorderScreen(
               }
 
               MotionEvent.ACTION_POINTER_UP -> {
-                // Critical fix: when one finger lifts after pinch/pan, switch cleanly to remaining finger!
                 if (gestureInMapZone) {
                   val liftedIdx = event.actionIndex
                   val liftedId = event.getPointerId(liftedIdx)
@@ -284,8 +289,8 @@ fun TricorderScreen(
       }
     )
 
-    // 2. Dual-Viewport Instrument Frames (in SPLIT_DUAL mode)
-    if (state.viewMode == ViewMode.SPLIT_DUAL) {
+    // 2. Dual-Viewport Instrument Frames (when in SPLIT_DUAL and not Read-Only Review)
+    if (state.viewMode == ViewMode.SPLIT_DUAL && state.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
       val cvTop = fullH * (1f - TricorderGlRenderer.SPLIT_CV_TOP_FRAC)
       val cvHeight = fullH * (TricorderGlRenderer.SPLIT_CV_TOP_FRAC - TricorderGlRenderer.SPLIT_CV_BOTTOM_FRAC)
       val mapTop = fullH * (1f - TricorderGlRenderer.SPLIT_MAP_TOP_FRAC)
@@ -308,9 +313,15 @@ fun TricorderScreen(
           verticalAlignment = Alignment.CenterVertically
         ) {
           Text(
-            text = "CV // ${state.cvFeatureCount} CORNERS • ${state.renderFps} FPS",
+            text = String.format(
+              Locale.US,
+              "CV // %d CORNERS • %d FPS (%.1fms)",
+              state.cvFeatureCount,
+              state.renderFps,
+              state.frameTimeMs
+            ),
             color = AccentGreen,
-            fontSize = 9.5.sp,
+            fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
           )
@@ -345,18 +356,20 @@ fun TricorderScreen(
           verticalAlignment = Alignment.CenterVertically
         ) {
           Text(
-            text = "3D // ${state.structuralPointCount} VOX • ${state.surfaceTriangleCount / 1000}k TRI",
+            text = "3D // ${state.structuralPointCount} VOX • LOD ${state.lodScalePct}%",
             color = AccentCyan,
-            fontSize = 9.5.sp,
+            fontSize = 9.sp,
             fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
           )
           Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            MiniPaneButton(
-              label = state.cameraDriveMode.label,
-              accent = if (state.cameraDriveMode == CameraDriveMode.CHASE_LAKITU) AccentGreen else AccentAmber,
-              onClick = onToggleCameraDriveMode
-            )
+            if (state.sessionMode == ScanSessionMode.LIVE_SCANNING) {
+              MiniPaneButton(
+                label = state.cameraDriveMode.label,
+                accent = if (state.cameraDriveMode == CameraDriveMode.CHASE_LAKITU) AccentGreen else AccentAmber,
+                onClick = onToggleCameraDriveMode
+              )
+            }
             MiniPaneButton(
               label = state.surfaceMode.label,
               accent = AccentCyan,
@@ -372,7 +385,7 @@ fun TricorderScreen(
       }
     }
 
-    // 3. Top Telemetry Header
+    // 3. Top Header + Read-Only / Relocalization Banner
     Column(
       modifier = Modifier
         .align(Alignment.TopCenter)
@@ -383,22 +396,81 @@ fun TricorderScreen(
       TopStatusCard(
         state = state,
         diagErrorCount = diagErrorCount,
-        onResumeLive = onResumeLiveScan,
         onOpenScans = { showScansDrawer = true },
         onOpenLogs = { showLogsDrawer = true }
       )
 
-      Spacer(modifier = Modifier.height(4.dp))
-
-      LiveSensorReadoutGrid(
-        sensors = state.sensors,
-        activeLayer = state.activeLayer,
-        selectedWifiBssid = state.selectedWifiBssid,
-        onTapLayer = { layer ->
-          onSetLayer(layer)
-          showWifiPicker = if (layer == SensorLayer.WIFI) !showWifiPicker else false
+      if (state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xE60B2239))
+            .border(1.dp, AccentCyan, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "CLOSED SCAN (READ-ONLY) • ${state.renderFps} FPS",
+              color = AccentCyan,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              fontFamily = FontFamily.Monospace
+            )
+            Text(
+              text = "${state.activeScanTitle ?: "Saved Scan"} • Camera & sensors off",
+              color = TextDim,
+              fontSize = 9.sp,
+              fontFamily = FontFamily.Monospace,
+              maxLines = 1
+            )
+          }
+          HudChip("NEW LIVE SCAN ▶", true, AccentGreen, onStartFreshLiveScan)
         }
-      )
+      } else if (state.sessionMode == ScanSessionMode.RELOCALIZING_PARTICLES) {
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xE6291D06))
+            .border(1.dp, AccentAmber, RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically
+        ) {
+          Column(modifier = Modifier.weight(1f)) {
+            Text(
+              text = "PARTICLE FILTER RELOCALIZING (${state.relocalizeProgressPct}%)",
+              color = AccentAmber,
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              fontFamily = FontFamily.Monospace
+            )
+            Text(
+              text = "Walk 2-3 steps & aim at walls/corners until gold dots lock",
+              color = TextPrimary,
+              fontSize = 8.5.sp,
+              fontFamily = FontFamily.Monospace
+            )
+          }
+          HudChip("LOCK HERE", true, AccentAmber, onManualLockRelocalize)
+        }
+      } else {
+        Spacer(modifier = Modifier.height(4.dp))
+        LiveSensorReadoutGrid(
+          sensors = state.sensors,
+          activeLayer = state.activeLayer,
+          selectedWifiBssid = state.selectedWifiBssid,
+          onTapLayer = { layer ->
+            onSetLayer(layer)
+            showWifiPicker = if (layer == SensorLayer.WIFI) !showWifiPicker else false
+          }
+        )
+      }
 
       if (showWifiPicker && state.activeLayer == SensorLayer.WIFI && state.sensors.topWifiNetworks.isNotEmpty()) {
         Spacer(modifier = Modifier.height(4.dp))
@@ -432,7 +504,7 @@ fun TricorderScreen(
       }
     }
 
-    // 4. Bottom Control Deck (with Persistent RESET VIEW + Surface/Field toggles!)
+    // 4. Bottom Control Deck
     Column(
       modifier = Modifier
         .align(Alignment.BottomCenter)
@@ -456,7 +528,6 @@ fun TricorderScreen(
 
       Spacer(modifier = Modifier.height(5.dp))
 
-      // Sensor Layer Strip + Render Mode Chips
       Row(
         modifier = Modifier
           .fillMaxWidth()
@@ -487,7 +558,6 @@ fun TricorderScreen(
 
       Spacer(modifier = Modifier.height(5.dp))
 
-      // Persistent Primary Action Bar (Always keeps ⟳ VIEW accessible!)
       Row(
         modifier = Modifier
           .fillMaxWidth()
@@ -499,19 +569,21 @@ fun TricorderScreen(
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically
       ) {
-        HudChip(
-          label = state.viewMode.label,
-          active = true,
-          accent = AccentAmber,
-          onClick = {
-            val next = when (state.viewMode) {
-              ViewMode.SPLIT_DUAL -> ViewMode.DOLLHOUSE_3D
-              ViewMode.DOLLHOUSE_3D -> ViewMode.AR_XRAY
-              ViewMode.AR_XRAY -> ViewMode.SPLIT_DUAL
+        if (state.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
+          HudChip(
+            label = state.viewMode.label,
+            active = true,
+            accent = AccentAmber,
+            onClick = {
+              val next = when (state.viewMode) {
+                ViewMode.SPLIT_DUAL -> ViewMode.DOLLHOUSE_3D
+                ViewMode.DOLLHOUSE_3D -> ViewMode.AR_XRAY
+                ViewMode.AR_XRAY -> ViewMode.SPLIT_DUAL
+              }
+              onSetViewMode(next)
             }
-            onSetViewMode(next)
-          }
-        )
+          )
+        }
 
         // Persistent Reset View Button!
         HudChip(
@@ -521,19 +593,24 @@ fun TricorderScreen(
           onClick = onResetView
         )
 
-        HudChip(
-          label = when {
-            state.viewingSavedScanTitle != null -> "LIVE ▶"
-            state.isRecording -> "REC ●"
-            else -> "PAUSE"
-          },
-          active = state.isRecording,
-          accent = if (state.isRecording) AccentGreen else AccentAmber,
-          onClick = onToggleRecord
-        )
+        if (state.sessionMode == ScanSessionMode.LIVE_SCANNING) {
+          HudChip(
+            label = if (state.isRecording) "REC ●" else "PAUSED",
+            active = state.isRecording,
+            accent = if (state.isRecording) AccentGreen else AccentRed,
+            onClick = onToggleRecord
+          )
+        } else if (state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
+          HudChip(
+            label = "NEW SCAN ▶",
+            active = true,
+            accent = AccentGreen,
+            onClick = onStartFreshLiveScan
+          )
+        }
 
         HudChip(
-          label = "SAVE",
+          label = "SCANS",
           active = false,
           accent = AccentGreen,
           onClick = { showScansDrawer = true }
@@ -560,27 +637,31 @@ fun TricorderScreen(
           onClick = onExportPly
         )
 
-        HudChip(
-          label = "CLR",
-          active = false,
-          accent = AccentRed,
-          onClick = onClearMap
-        )
+        if (state.sessionMode == ScanSessionMode.LIVE_SCANNING) {
+          HudChip(
+            label = "CLR",
+            active = false,
+            accent = AccentRed,
+            onClick = onClearMap
+          )
+        }
       }
     }
 
-    // 5. Privacy-First Save & Load Scans Drawer
     if (showScansDrawer) {
       ScansManagerOverlay(
         savedScans = state.savedScans,
+        isReadOnlyMode = state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW,
         hasGpsFix = state.sensors.latitude.isFinite() && state.sensors.longitude.isFinite(),
         currentStructCount = state.structuralPointCount,
         currentSensorCount = state.sensorVoxelCount,
-        onSave = { label, includeGps ->
-          onSaveScan(label, includeGps)
+        onSave = onSaveScan,
+        onOpenReadOnly = { id ->
+          onOpenScanReadOnly(id)
+          showScansDrawer = false
         },
-        onLoad = { id ->
-          onLoadScan(id)
+        onOpenAndContinue = { id ->
+          onOpenScanAndContinue(id)
           showScansDrawer = false
         },
         onDelete = onDeleteScan,
@@ -588,7 +669,6 @@ fun TricorderScreen(
       )
     }
 
-    // 6. Crash & GL Diagnostics Drawer
     if (showLogsDrawer) {
       DiagnosticsDrawerOverlay(
         logs = diagLogs,
@@ -604,16 +684,18 @@ fun TricorderScreen(
 @Composable
 private fun ScansManagerOverlay(
   savedScans: List<SavedScanSummary>,
+  isReadOnlyMode: Boolean,
   hasGpsFix: Boolean,
   currentStructCount: Int,
   currentSensorCount: Int,
   onSave: (String, Boolean) -> Unit,
-  onLoad: (String) -> Unit,
+  onOpenReadOnly: (String) -> Unit,
+  onOpenAndContinue: (String) -> Unit,
   onDelete: (String) -> Unit,
   onClose: () -> Unit
 ) {
   var customLabel by remember { mutableStateOf("") }
-  var includeGps by remember { mutableStateOf(false) } // Strictly OFF by default!
+  var includeGps by remember { mutableStateOf(false) }
   val previewTimestamp = remember {
     SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
   }
@@ -621,7 +703,7 @@ private fun ScansManagerOverlay(
   Box(
     modifier = Modifier
       .fillMaxSize()
-      .background(Color(0xF0040810))
+      .background(Color(0xF2040810))
       .statusBarsPadding()
       .navigationBarsPadding()
       .padding(12.dp)
@@ -644,89 +726,89 @@ private fun ScansManagerOverlay(
 
       Spacer(modifier = Modifier.height(10.dp))
 
-      // Privacy-First Save Card
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .clip(RoundedCornerShape(10.dp))
-          .background(Color(0xFF0A1424))
-          .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
-          .padding(10.dp)
-      ) {
-        Text(
-          text = "SAVE CURRENT SCAN ($currentStructCount solid vox • $currentSensorCount field vox)",
-          color = AccentGreen,
-          fontSize = 11.sp,
-          fontWeight = FontWeight.Bold,
-          fontFamily = FontFamily.Monospace
-        )
-        Text(
-          text = "Default ID: $previewTimestamp • Wi-Fi SSIDs & MACs are never stored.",
-          color = TextDim,
-          fontSize = 9.5.sp,
-          fontFamily = FontFamily.Monospace
-        )
-        Spacer(modifier = Modifier.height(6.dp))
-
-        OutlinedTextField(
-          value = customLabel,
-          onValueChange = { customLabel = it },
-          modifier = Modifier.fillMaxWidth(),
-          singleLine = true,
-          placeholder = {
-            Text("Optional label (e.g. Upstairs Office)", color = TextDim, fontSize = 11.sp)
-          },
-          colors = OutlinedTextFieldDefaults.colors(
-            focusedTextColor = TextPrimary,
-            unfocusedTextColor = TextPrimary,
-            focusedBorderColor = AccentCyan,
-            unfocusedBorderColor = Color(0x5556728C)
-          )
-        )
-
-        Row(
+      if (!isReadOnlyMode) {
+        Column(
           modifier = Modifier
             .fillMaxWidth()
-            .clickable { includeGps = !includeGps }
-            .padding(vertical = 2.dp),
-          verticalAlignment = Alignment.CenterVertically
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF0A1424))
+            .border(1.dp, HudBorder, RoundedCornerShape(10.dp))
+            .padding(10.dp)
         ) {
-          Checkbox(
-            checked = includeGps,
-            onCheckedChange = { includeGps = it },
-            colors = CheckboxDefaults.colors(checkedColor = AccentAmber)
-          )
           Text(
-            text = if (hasGpsFix) {
-              "Optional: Include GPS coordinates & elevation (off by default)"
-            } else {
-              "Optional: Include GPS & elevation (no current GPS fix)"
-            },
-            color = TextPrimary,
-            fontSize = 10.sp,
+            text = "SAVE CURRENT SCAN ($currentStructCount solid vox • $currentSensorCount field vox)",
+            color = AccentGreen,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
             fontFamily = FontFamily.Monospace
           )
-        }
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-          HudChip(
-            label = "SAVE SCAN NOW",
-            active = true,
-            accent = AccentGreen,
-            onClick = {
-              onSave(customLabel, includeGps)
-              customLabel = ""
-            }
+          Text(
+            text = "Default ID: $previewTimestamp • Wi-Fi SSIDs & MACs are stripped.",
+            color = TextDim,
+            fontSize = 9.5.sp,
+            fontFamily = FontFamily.Monospace
           )
+          Spacer(modifier = Modifier.height(6.dp))
+
+          OutlinedTextField(
+            value = customLabel,
+            onValueChange = { customLabel = it },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            placeholder = {
+              Text("Optional label (e.g. Main Floor)", color = TextDim, fontSize = 11.sp)
+            },
+            colors = OutlinedTextFieldDefaults.colors(
+              focusedTextColor = TextPrimary,
+              unfocusedTextColor = TextPrimary,
+              focusedBorderColor = AccentCyan,
+              unfocusedBorderColor = Color(0x5556728C)
+            )
+          )
+
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { includeGps = !includeGps }
+              .padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+          ) {
+            Checkbox(
+              checked = includeGps,
+              onCheckedChange = { includeGps = it },
+              colors = CheckboxDefaults.colors(checkedColor = AccentAmber)
+            )
+            Text(
+              text = if (hasGpsFix) {
+                "Optional: Include GPS coordinates & elevation (off by default)"
+              } else {
+                "Optional: Include GPS & elevation (no current GPS fix)"
+              },
+              color = TextPrimary,
+              fontSize = 10.sp,
+              fontFamily = FontFamily.Monospace
+            )
+          }
+
+          Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            HudChip(
+              label = "SAVE SCAN NOW",
+              active = true,
+              accent = AccentGreen,
+              onClick = {
+                onSave(customLabel, includeGps)
+                customLabel = ""
+              }
+            )
+          }
         }
+        Spacer(modifier = Modifier.height(10.dp))
       }
 
-      Spacer(modifier = Modifier.height(10.dp))
-
       Text(
-        text = "SAVED SCANS (${savedScans.size})",
+        text = "SAVED SCANS (${savedScans.size}) — DEFAULT OPEN IS READ-ONLY",
         color = TextDim,
-        fontSize = 11.sp,
+        fontSize = 10.5.sp,
         fontWeight = FontWeight.Bold,
         fontFamily = FontFamily.Monospace
       )
@@ -739,7 +821,7 @@ private fun ScansManagerOverlay(
           .background(Color(0xFF070F1C))
           .border(1.dp, Color(0x3329D9FF), RoundedCornerShape(8.dp))
           .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
       ) {
         if (savedScans.isEmpty()) {
           item {
@@ -752,43 +834,47 @@ private fun ScansManagerOverlay(
           }
         } else {
           items(savedScans, key = { it.id }) { item ->
-            Row(
+            Column(
               modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(7.dp))
+                .clip(RoundedCornerShape(8.dp))
                 .background(Color(0xFF0D182A))
-                .padding(8.dp),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically
+                .padding(9.dp)
             ) {
-              Column(modifier = Modifier.weight(1f)) {
-                Text(
-                  text = item.displayTitle,
-                  color = TextPrimary,
-                  fontSize = 11.sp,
-                  fontWeight = FontWeight.Bold,
-                  fontFamily = FontFamily.Monospace
+              Text(
+                text = item.displayTitle,
+                color = TextPrimary,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+              )
+              val gpsNote = if (item.hasGpsMetadata) {
+                String.format(
+                  Locale.US,
+                  " • GPS(%.4f, %.4f, %.0fm)",
+                  item.latitude,
+                  item.longitude,
+                  if (item.elevationMeters.isFinite()) item.elevationMeters else 0.0
                 )
-                val gpsNote = if (item.hasGpsMetadata) {
-                  String.format(
-                    Locale.US,
-                    " • GPS(%.4f, %.4f, %.0fm)",
-                    item.latitude,
-                    item.longitude,
-                    if (item.elevationMeters.isFinite()) item.elevationMeters else 0.0
-                  )
-                } else {
-                  " • Private (No GPS)"
-                }
-                Text(
-                  text = "${item.structureCount} vox • ${item.sensorCount} sensors • ${item.fileSizeBytes / 1024} KB$gpsNote",
-                  color = TextDim,
-                  fontSize = 9.sp,
-                  fontFamily = FontFamily.Monospace
-                )
+              } else {
+                " • Private (No GPS)"
               }
-              Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                HudChip("OPEN", true, AccentCyan) { onLoad(item.id) }
+              Text(
+                text = "${item.structureCount} vox • ${item.sensorCount} sensors • ${item.fileSizeBytes / 1024} KB$gpsNote",
+                color = TextDim,
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace
+              )
+              Spacer(modifier = Modifier.height(6.dp))
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+              ) {
+                // Default primary button: Closed Read-Only Review!
+                HudChip("VIEW (READ-ONLY)", true, AccentCyan) { onOpenReadOnly(item.id) }
+                // Secondary option: Particle Filter Relocalize & Continue!
+                HudChip("CONTINUE (+MCL)", false, AccentAmber) { onOpenAndContinue(item.id) }
+                Spacer(modifier = Modifier.weight(1f))
                 HudChip("DEL", false, AccentRed) { onDelete(item.id) }
               }
             }
@@ -823,7 +909,6 @@ private fun MiniPaneButton(label: String, accent: Color, onClick: () -> Unit) {
 private fun TopStatusCard(
   state: TricorderUiState,
   diagErrorCount: Int,
-  onResumeLive: () -> Unit,
   onOpenScans: () -> Unit,
   onOpenLogs: () -> Unit
 ) {
@@ -850,7 +935,8 @@ private fun TopStatusCard(
             .clip(RoundedCornerShape(4.dp))
             .background(
               when {
-                state.viewingSavedScanTitle != null -> AccentCyan
+                state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW -> AccentCyan
+                state.sessionMode == ScanSessionMode.RELOCALIZING_PARTICLES -> AccentAmber
                 state.fastSweepActive -> AccentAmber
                 state.isTracking -> AccentGreen
                 else -> AccentAmber
@@ -859,7 +945,7 @@ private fun TopStatusCard(
         )
         Spacer(modifier = Modifier.width(6.dp))
         Text(
-          text = state.viewingSavedScanTitle?.let { "SAVED: $it" } ?: state.trackingStatus,
+          text = state.trackingStatus,
           color = if (state.fastSweepActive) AccentAmber else TextPrimary,
           fontSize = 10.sp,
           fontWeight = FontWeight.Bold,
@@ -870,12 +956,12 @@ private fun TopStatusCard(
       Text(
         text = String.format(
           Locale.US,
-          "XYZ(%+.2f, %+.2f, %+.2f)m • %s • %s",
+          "XYZ(%+.2f,%+.2f,%+.2f)m • %d FPS (%.1fms)",
           state.poseX,
           state.poseY,
           state.poseZ,
-          state.cameraDriveMode.label,
-          state.depthModeLabel
+          state.renderFps,
+          state.frameTimeMs
         ),
         color = TextDim,
         fontSize = 9.sp,
@@ -885,9 +971,6 @@ private fun TopStatusCard(
     }
 
     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-      if (state.viewingSavedScanTitle != null) {
-        HudChip("LIVE ▶", true, AccentGreen, onResumeLive)
-      }
       HudChip("SCANS (${state.savedScans.size})", false, AccentGreen, onOpenScans)
       HudChip(
         label = if (diagErrorCount > 0) "!$diagErrorCount" else "LOGS",

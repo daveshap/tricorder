@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import com.daveshap.tricorder.ar.TricorderGlRenderer
 import com.daveshap.tricorder.diagnostics.TricorderDiagnostics
+import com.daveshap.tricorder.model.ScanSessionMode
 import com.daveshap.tricorder.ui.TricorderScreen
 import com.daveshap.tricorder.ui.TricorderViewModel
 import com.daveshap.tricorder.ui.theme.TricorderTheme
@@ -35,7 +36,9 @@ class MainActivity : ComponentActivity() {
     ActivityResultContracts.RequestMultiplePermissions()
   ) {
     viewModel.onPermissionsUpdated()
-    ensureArSessionResumed()
+    if (viewModel.uiState.value.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
+      ensureArSessionResumed()
+    }
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,12 +50,38 @@ class MainActivity : ComponentActivity() {
     renderer = TricorderGlRenderer(
       worldStore = viewModel.worldStore,
       orbitCamera = viewModel.orbitCamera,
+      relocalizer = viewModel.relocalizer,
       latestSensorsProvider = { viewModel.sensorCollector.latestSnapshot },
-      onFrameTelemetry = { tracking, fastSweep, status, px, py, pz, cvFeat, fps ->
-        viewModel.updateArTelemetry(tracking, fastSweep, status, px, py, pz, cvFeat, fps)
+      onRelocalizationConverged = { viewModel.onParticleFilterConverged() },
+      onFrameTelemetry = { tracking, fastSweep, status, px, py, pz, cvFeat, fps, workMs, lodPct, relocPct ->
+        viewModel.updateArTelemetry(
+          tracking, fastSweep, status, px, py, pz, cvFeat, fps, workMs, lodPct, relocPct
+        )
       }
     )
+
     viewModel.onRequestRendererRefresh = { renderer.forceImmediateRebuild() }
+    viewModel.livePoseSupplier = {
+      floatArrayOf(
+        renderer.latestLiveX,
+        renderer.latestLiveY,
+        renderer.latestLiveZ,
+        renderer.latestLiveYaw
+      )
+    }
+    viewModel.onArHardwareActiveChanged = { shouldRun ->
+      runOnUiThread {
+        if (shouldRun) {
+          ensureArSessionResumed()
+        } else {
+          try {
+            arSession?.pause()
+            TricorderDiagnostics.info("ARCore", "Paused ARCore hardware for Read-Only Review")
+          } catch (_: Throwable) {
+          }
+        }
+      }
+    }
 
     requestAllTricorderPermissionsIfNeeded()
 
@@ -86,13 +115,15 @@ class MainActivity : ComponentActivity() {
           onSetLayer = viewModel::setActiveLayer,
           onSelectWifiBssid = viewModel::setSelectedWifiBssid,
           onToggleRecord = viewModel::toggleRecording,
-          onResumeLiveScan = viewModel::resumeLiveScanning,
+          onStartFreshLiveScan = viewModel::startFreshLiveScan,
+          onManualLockRelocalize = viewModel::manualLockRelocalizationHere,
           onToggleStructure = viewModel::toggleStructure,
           onToggleSlice = viewModel::toggleSlice,
           onSetSliceCeiling = viewModel::setSliceCeiling,
           onClearMap = viewModel::clearMap,
           onSaveScan = viewModel::saveCurrentScan,
-          onLoadScan = viewModel::loadSavedScan,
+          onOpenScanReadOnly = viewModel::openScanReadOnly,
+          onOpenScanAndContinue = viewModel::openScanAndRelocalize,
           onDeleteScan = viewModel::deleteSavedScan,
           onExportPly = { viewModel.exportAndSharePly(this) },
           onCopyLogs = { viewModel.copyLogsToClipboard(this) },
@@ -106,8 +137,10 @@ class MainActivity : ComponentActivity() {
 
   override fun onResume() {
     super.onResume()
-    viewModel.onResumeSensors()
-    ensureArSessionResumed()
+    if (viewModel.uiState.value.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
+      viewModel.onResumeSensors()
+      ensureArSessionResumed()
+    }
     glSurfaceView?.onResume()
   }
 
@@ -147,7 +180,7 @@ class MainActivity : ComponentActivity() {
     if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) !=
       PackageManager.PERMISSION_GRANTED
     ) {
-      viewModel.updateArTelemetry(false, false, "Grant Camera permission", 0f, 0f, 0f, 0, 0)
+      viewModel.updateArTelemetry(false, false, "Grant Camera permission", 0f, 0f, 0f, 0, 0, 0f, 100, 0)
       return
     }
 
@@ -166,12 +199,11 @@ class MainActivity : ComponentActivity() {
           planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
           lightEstimationMode = Config.LightEstimationMode.AMBIENT_INTENSITY
 
-          // Prefer AUTOMATIC dense Tensor depth first for fast, solid surface reconstruction!
           if (session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
             depthMode = Config.DepthMode.AUTOMATIC
             renderer.useDepthApi = true
             viewModel.updateDepthModeLabel("Dense Depth")
-            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.AUTOMATIC (dense depth)")
+            TricorderDiagnostics.info("ARCore", "Enabled Config.DepthMode.AUTOMATIC")
           } else if (session.isDepthModeSupported(Config.DepthMode.RAW_DEPTH_ONLY)) {
             depthMode = Config.DepthMode.RAW_DEPTH_ONLY
             renderer.useDepthApi = true
@@ -181,7 +213,7 @@ class MainActivity : ComponentActivity() {
             depthMode = Config.DepthMode.DISABLED
             renderer.useDepthApi = false
             viewModel.updateDepthModeLabel("SLAM Sparse")
-            TricorderDiagnostics.warn("ARCore", "Depth API unsupported; using SLAM sparse cloud")
+            TricorderDiagnostics.warn("ARCore", "Depth API unsupported")
           }
         }
         session.configure(config)
@@ -199,7 +231,7 @@ class MainActivity : ComponentActivity() {
       arSession?.resume()
     } catch (e: Throwable) {
       TricorderDiagnostics.error("ARCore", "Failed to start ARCore session", e)
-      viewModel.updateArTelemetry(false, false, "ARCore error: ${e.javaClass.simpleName}", 0f, 0f, 0f, 0, 0)
+      viewModel.updateArTelemetry(false, false, "ARCore error: ${e.javaClass.simpleName}", 0f, 0f, 0f, 0, 0, 0f, 100, 0)
     }
   }
 }

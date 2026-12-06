@@ -210,12 +210,30 @@ class OrbitCameraController {
     }
   }
 
-  fun computeViewProjection(aspect: Float, outView: FloatArray, outProj: FloatArray, outVp: FloatArray) {
+  fun computeViewProjection(
+    aspect: Float,
+    outView: FloatArray,
+    outProj: FloatArray,
+    outVp: FloatArray,
+    outEyePos: FloatArray? = null,
+    outTargetPos: FloatArray? = null
+  ) {
     synchronized(lock) {
       val cosPitch = cos(pitchRad)
       val eyeX = targetX + distanceMeters * cosPitch * sin(yawRad)
       val eyeY = targetY + distanceMeters * sin(pitchRad)
       val eyeZ = targetZ + distanceMeters * cosPitch * cos(yawRad)
+
+      if (outEyePos != null && outEyePos.size >= 3) {
+        outEyePos[0] = eyeX
+        outEyePos[1] = eyeY
+        outEyePos[2] = eyeZ
+      }
+      if (outTargetPos != null && outTargetPos.size >= 3) {
+        outTargetPos[0] = if (driveMode == CameraDriveMode.CHASE_LAKITU) lastPhoneX else targetX
+        outTargetPos[1] = if (driveMode == CameraDriveMode.CHASE_LAKITU) lastPhoneY else targetY
+        outTargetPos[2] = if (driveMode == CameraDriveMode.CHASE_LAKITU) lastPhoneZ else targetZ
+      }
 
       Matrix.setLookAtM(
         outView, 0,

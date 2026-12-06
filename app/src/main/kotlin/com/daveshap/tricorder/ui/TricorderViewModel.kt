@@ -9,10 +9,12 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.daveshap.tricorder.ar.OrbitCameraController
+import com.daveshap.tricorder.ar.ParticleFilterRelocalizer
 import com.daveshap.tricorder.diagnostics.DiagEntry
 import com.daveshap.tricorder.diagnostics.TricorderDiagnostics
 import com.daveshap.tricorder.model.CameraDriveMode
 import com.daveshap.tricorder.model.CvVisualStyle
+import com.daveshap.tricorder.model.ScanSessionMode
 import com.daveshap.tricorder.model.SensorFieldMode
 import com.daveshap.tricorder.model.SensorLayer
 import com.daveshap.tricorder.model.SurfaceRenderMode
@@ -37,6 +39,7 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
 
   val worldStore = SpatialWorldStore()
   val orbitCamera = OrbitCameraController()
+  val relocalizer = ParticleFilterRelocalizer()
   val sensorCollector = MultiSensorCollector(application.applicationContext, viewModelScope)
   private val scanRepo = ScanRepository(application.applicationContext)
 
@@ -47,26 +50,35 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
   val diagErrorCount: StateFlow<Int> = TricorderDiagnostics.errorCount
 
   var onRequestRendererRefresh: (() -> Unit)? = null
+  var onArHardwareActiveChanged: ((Boolean) -> Unit)? = null
+  var livePoseSupplier: (() -> FloatArray)? = null
 
   init {
+    relocalizer.resetIdentity()
     refreshSavedScansList()
     viewModelScope.launch {
       sensorCollector.snapshot.collect { snap ->
         _uiState.update { state ->
-          state.copy(
-            sensors = snap,
-            structuralPointCount = worldStore.getStructureCount(),
-            surfaceTriangleCount = worldStore.surfaceTriangleCount,
-            sensorVoxelCount = worldStore.getSensorVoxelCount(),
-            cameraDriveMode = orbitCamera.driveMode
-          )
+          if (state.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
+            state
+          } else {
+            state.copy(
+              sensors = snap,
+              structuralPointCount = worldStore.getStructureCount(),
+              surfaceTriangleCount = worldStore.surfaceTriangleCount,
+              sensorVoxelCount = worldStore.getSensorVoxelCount(),
+              cameraDriveMode = orbitCamera.driveMode
+            )
+          }
         }
       }
     }
   }
 
   fun onResumeSensors() {
-    sensorCollector.start()
+    if (_uiState.value.sessionMode != ScanSessionMode.READ_ONLY_REVIEW) {
+      sensorCollector.start()
+    }
   }
 
   fun onPauseSensors() {
@@ -78,34 +90,36 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun setViewMode(mode: ViewMode) {
-    // Do NOT forcibly reset camera angle when switching SPLIT <-> FULL!
+    if (_uiState.value.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) return
     _uiState.update { it.copy(viewMode = mode) }
   }
 
-  /**
-   * Persistent "Reset View" untangle button:
-   * Restores clean default framing, disables accidental ceiling slice, and snaps back to Chase mode
-   * (or centers on saved scan centroid if inspecting a loaded scan).
-   */
   fun resetAllViews() {
     val cur = _uiState.value
-    if (cur.viewingSavedScanTitle != null) {
+    if (cur.sessionMode != ScanSessionMode.LIVE_SCANNING) {
       val center = worldStore.computeScanCentroid()
       orbitCamera.resetView(liveScanning = false, customCenter = center)
+      _uiState.update {
+        it.copy(
+          cameraDriveMode = orbitCamera.driveMode,
+          sliceEnabled = false
+        )
+      }
     } else {
       orbitCamera.resetView(liveScanning = true, customCenter = null)
-    }
-    _uiState.update {
-      it.copy(
-        viewMode = if (it.viewingSavedScanTitle != null) ViewMode.DOLLHOUSE_3D else ViewMode.SPLIT_DUAL,
-        cameraDriveMode = orbitCamera.driveMode,
-        sliceEnabled = false
-      )
+      _uiState.update {
+        it.copy(
+          viewMode = ViewMode.SPLIT_DUAL,
+          cameraDriveMode = orbitCamera.driveMode,
+          sliceEnabled = false
+        )
+      }
     }
     onRequestRendererRefresh?.invoke()
   }
 
   fun toggleCameraDriveMode() {
+    if (_uiState.value.sessionMode != ScanSessionMode.LIVE_SCANNING) return
     val next = if (orbitCamera.driveMode == CameraDriveMode.CHASE_LAKITU) {
       CameraDriveMode.FREE_ORBIT
     } else {
@@ -161,30 +175,144 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun toggleRecording() {
     val cur = _uiState.value
-    if (cur.viewingSavedScanTitle != null) {
-      resumeLiveScanning()
-      return
+    if (cur.sessionMode == ScanSessionMode.READ_ONLY_REVIEW) {
+      return // Read-only scans never record unless user explicitly starts New Scan or Continue!
     }
     _uiState.update { it.copy(isRecording = !it.isRecording) }
   }
 
-  fun resumeLiveScanning() {
+  fun startFreshLiveScan() {
     worldStore.clear()
+    relocalizer.resetIdentity()
     sensorCollector.resetBaseline()
+    sensorCollector.start()
+    onArHardwareActiveChanged?.invoke(true)
     orbitCamera.resetView(liveScanning = true, customCenter = null)
     _uiState.update {
       it.copy(
-        viewingSavedScanTitle = null,
+        sessionMode = ScanSessionMode.LIVE_SCANNING,
+        activeScanTitle = null,
         isRecording = true,
         viewMode = ViewMode.SPLIT_DUAL,
         cameraDriveMode = CameraDriveMode.CHASE_LAKITU,
         structuralPointCount = 0,
         surfaceTriangleCount = 0,
         sensorVoxelCount = 0,
-        exportMessage = "Resumed live 3D scanning"
+        exportMessage = "Started fresh live 3D scan"
       )
     }
     onRequestRendererRefresh?.invoke()
+  }
+
+  /**
+   * Default OPEN action: Strict Read-Only Scan Review!
+   * Stops ARCore camera & live sensor collectors completely so the saved scan is closed/immutable & silky smooth.
+   */
+  fun openScanReadOnly(scanId: String) {
+    viewModelScope.launch {
+      try {
+        // Pause ARCore & live sensors immediately!
+        onArHardwareActiveChanged?.invoke(false)
+        sensorCollector.stop()
+
+        val loaded = withContext(Dispatchers.IO) {
+          scanRepo.loadScanInto(scanId, worldStore)
+        }
+        if (loaded != null) {
+          val center = worldStore.computeScanCentroid()
+          orbitCamera.resetView(liveScanning = false, customCenter = center)
+          _uiState.update {
+            it.copy(
+              sessionMode = ScanSessionMode.READ_ONLY_REVIEW,
+              activeScanTitle = loaded.displayTitle,
+              isRecording = false,
+              viewMode = ViewMode.DOLLHOUSE_3D,
+              cameraDriveMode = CameraDriveMode.FREE_ORBIT,
+              selectedWifiBssid = null,
+              structuralPointCount = worldStore.getStructureCount(),
+              sensorVoxelCount = worldStore.getSensorVoxelCount(),
+              exportMessage = "Opened '${loaded.displayTitle}' (Read-Only Review)"
+            )
+          }
+          onRequestRendererRefresh?.invoke()
+        }
+      } catch (t: Throwable) {
+        TricorderDiagnostics.error("LoadScan", "Failed to open scan $scanId", t)
+        _uiState.update { it.copy(exportMessage = "Open failed: ${t.message}") }
+      }
+    }
+  }
+
+  /**
+   * Explicit "Continue Scan" action: Loads saved map, turns on ARCore + Sensors,
+   * and launches the 4-DoF Monte Carlo Particle Filter to relocalize before resuming fusion!
+   */
+  fun openScanAndRelocalize(scanId: String) {
+    viewModelScope.launch {
+      try {
+        val loaded = withContext(Dispatchers.IO) {
+          scanRepo.loadScanInto(scanId, worldStore)
+        }
+        if (loaded != null) {
+          sensorCollector.start()
+          onArHardwareActiveChanged?.invoke(true)
+          val livePose = livePoseSupplier?.invoke() ?: floatArrayOf(0f, 0f, 0f, 0f)
+          relocalizer.startRelocalization(worldStore, livePose[0], livePose[1], livePose[2])
+
+          val center = worldStore.computeScanCentroid()
+          orbitCamera.resetView(liveScanning = false, customCenter = center)
+          _uiState.update {
+            it.copy(
+              sessionMode = ScanSessionMode.RELOCALIZING_PARTICLES,
+              activeScanTitle = loaded.displayTitle,
+              relocalizeProgressPct = 8,
+              isRecording = false,
+              viewMode = ViewMode.SPLIT_DUAL,
+              cameraDriveMode = CameraDriveMode.FREE_ORBIT,
+              selectedWifiBssid = null,
+              structuralPointCount = worldStore.getStructureCount(),
+              sensorVoxelCount = worldStore.getSensorVoxelCount(),
+              exportMessage = "Particle Filter active: pan across walls/corners to relocalize!"
+            )
+          }
+          onRequestRendererRefresh?.invoke()
+        }
+      } catch (t: Throwable) {
+        TricorderDiagnostics.error("ContinueScan", "Failed to relocalize scan $scanId", t)
+        _uiState.update { it.copy(exportMessage = "Continue failed: ${t.message}") }
+      }
+    }
+  }
+
+  fun onParticleFilterConverged() {
+    orbitCamera.setDriveMode(CameraDriveMode.CHASE_LAKITU)
+    _uiState.update {
+      it.copy(
+        sessionMode = ScanSessionMode.LIVE_SCANNING,
+        isRecording = true,
+        relocalizeProgressPct = 100,
+        cameraDriveMode = CameraDriveMode.CHASE_LAKITU,
+        exportMessage = "Relocalized! Continuing scan seamlessly."
+      )
+    }
+  }
+
+  /**
+   * Manual instant fallback if user stands at the saved scan's center/start and taps "LOCK HERE".
+   */
+  fun manualLockRelocalizationHere() {
+    val live = livePoseSupplier?.invoke() ?: floatArrayOf(0f, 0f, 0f, 0f)
+    val center = worldStore.computeScanCentroid()
+    relocalizer.forceLockAtTarget(
+      liveX = live[0],
+      liveY = live[1],
+      liveZ = live[2],
+      liveYaw = live[3],
+      targetMapX = center[0],
+      targetMapY = center[1],
+      targetMapZ = center[2]
+    )
+    onParticleFilterConverged()
   }
 
   fun toggleStructure() {
@@ -206,18 +334,7 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun clearMap() {
-    worldStore.clear()
-    sensorCollector.resetBaseline()
-    _uiState.update {
-      it.copy(
-        viewingSavedScanTitle = null,
-        structuralPointCount = 0,
-        surfaceTriangleCount = 0,
-        sensorVoxelCount = 0,
-        exportMessage = "Cleared 3D map & reset barometer baseline"
-      )
-    }
-    onRequestRendererRefresh?.invoke()
+    startFreshLiveScan()
   }
 
   fun clearExportMessage() {
@@ -252,36 +369,6 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun loadSavedScan(scanId: String) {
-    viewModelScope.launch {
-      try {
-        val loaded = withContext(Dispatchers.IO) {
-          scanRepo.loadScanInto(scanId, worldStore)
-        }
-        if (loaded != null) {
-          val center = worldStore.computeScanCentroid()
-          orbitCamera.resetView(liveScanning = false, customCenter = center)
-          _uiState.update {
-            it.copy(
-              viewingSavedScanTitle = loaded.displayTitle,
-              isRecording = false,
-              viewMode = ViewMode.DOLLHOUSE_3D,
-              cameraDriveMode = CameraDriveMode.FREE_ORBIT,
-              selectedWifiBssid = null,
-              structuralPointCount = worldStore.getStructureCount(),
-              sensorVoxelCount = worldStore.getSensorVoxelCount(),
-              exportMessage = "Loaded '${loaded.displayTitle}'"
-            )
-          }
-          onRequestRendererRefresh?.invoke()
-        }
-      } catch (t: Throwable) {
-        TricorderDiagnostics.error("LoadScan", "Failed to load scan $scanId", t)
-        _uiState.update { it.copy(exportMessage = "Load failed: ${t.message}") }
-      }
-    }
-  }
-
   fun deleteSavedScan(scanId: String) {
     viewModelScope.launch {
       withContext(Dispatchers.IO) { scanRepo.deleteScan(scanId) }
@@ -304,7 +391,10 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
     py: Float,
     pz: Float,
     cvFeatures: Int,
-    fps: Int
+    fps: Int,
+    frameWorkMs: Float,
+    lodPct: Int,
+    relocPct: Int
   ) {
     _uiState.update {
       it.copy(
@@ -316,7 +406,12 @@ class TricorderViewModel(application: Application) : AndroidViewModel(applicatio
         poseZ = pz,
         cvFeatureCount = cvFeatures,
         renderFps = fps,
+        frameTimeMs = frameWorkMs,
+        lodScalePct = lodPct,
+        relocalizeProgressPct = relocPct,
+        structuralPointCount = worldStore.getStructureCount(),
         surfaceTriangleCount = worldStore.surfaceTriangleCount,
+        sensorVoxelCount = worldStore.getSensorVoxelCount(),
         cameraDriveMode = orbitCamera.driveMode
       )
     }
